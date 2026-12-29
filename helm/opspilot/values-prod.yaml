@@ -1,0 +1,7 @@
+replicas: 3
+resources:
+  requests: {cpu: 250m, memory: 256Mi}
+  limits: {cpu: "1", memory: 1Gi}
+ingress:
+  enabled: true
+  host: opspilot.example.com

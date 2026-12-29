@@ -1,0 +1,6 @@
+apiVersion: v2
+name: opspilot
+description: OpsPilot incident and deployment dashboard
+type: application
+version: 0.1.0
+appVersion: "1.0.0"

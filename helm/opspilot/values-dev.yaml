@@ -1,0 +1,4 @@
+replicas: 1
+ingress:
+  enabled: true
+  host: opspilot.dev.local

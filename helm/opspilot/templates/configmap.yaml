@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: opspilot-config
+  namespace: {{ .Values.namespace }}
+data:
+  AI_MODE: "mock"
+  CORS_ORIGINS: "https://{{ .Values.ingress.host }}"
