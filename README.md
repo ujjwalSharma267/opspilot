@@ -113,6 +113,8 @@ npm install
 npm run build
 ```
 
+The direct frontend dependency versions are pinned in `package.json`. Generate and commit `frontend/package-lock.json` with `npm install` on a network-enabled machine before treating dependency resolution as fully reproducible; this build environment could not reach the npm registry.
+
 The provided tests cover health and a Viewer RBAC denial. Extend tests for full incident lifecycle, service CRUD, deployment creation, pagination, invalid transitions and AI mock output before production use.
 
 ## Container and Kubernetes
