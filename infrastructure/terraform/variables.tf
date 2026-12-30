@@ -11,3 +11,9 @@ variable "db_password" {
   sensitive   = true
   description = "Supply through TF_VAR_db_password; never commit a value."
 }
+
+variable "jwt_secret" {
+  type = string
+  sensitive = true
+  description = "Supply through TF_VAR_jwt_secret; never commit a value."
+}

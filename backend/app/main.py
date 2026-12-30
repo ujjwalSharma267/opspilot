@@ -2,8 +2,10 @@ import os, logging, uuid, time
 from collections import defaultdict, deque
 from datetime import datetime, timezone, timedelta
 from fastapi import FastAPI, Depends, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from pydantic import BaseModel, EmailStr, Field, ConfigDict
 from sqlalchemy.orm import Session
 from sqlalchemy import select, func
@@ -48,6 +50,16 @@ async def request_context(request: Request, call_next):
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     logger.info('{"event":"http_request","request_id":"%s","method":"%s","path":"%s","status":%s}', request_id, request.method, request.url.path, response.status_code)
     return response
+
+@app.exception_handler(StarletteHTTPException)
+async def http_error(request: Request, exc: StarletteHTTPException):
+    code = {401: "unauthorized", 403: "forbidden", 404: "not_found", 409: "conflict", 422: "validation_error", 429: "rate_limited"}.get(exc.status_code, "request_error")
+    return JSONResponse(status_code=exc.status_code, content={"error": {"code": code, "message": str(exc.detail)}}, headers=exc.headers)
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: Request, exc: RequestValidationError):
+    details = [{"field": ".".join(str(part) for part in item["loc"]), "message": item["msg"]} for item in exc.errors()]
+    return JSONResponse(status_code=422, content={"error": {"code": "validation_error", "message": "Request validation failed", "details": details}})
 
 @app.exception_handler(Exception)
 async def unhandled_error(request: Request, exc: Exception):
@@ -109,8 +121,12 @@ def login(data: LoginIn, db: Session = Depends(get_db)):
 def me(user: User = Depends(current_user)): return user
 
 @app.get("/api/services")
-def list_services(db: Session = Depends(get_db), user: User = Depends(current_user)):
-    return db.scalars(select(Service).order_by(Service.name)).all()
+def list_services(page: int = 1, page_size: int = 100, db: Session = Depends(get_db), user: User = Depends(current_user)):
+    page_params(page, page_size)
+    query = select(Service).order_by(Service.name)
+    total = db.scalar(select(func.count()).select_from(Service)) or 0
+    items = db.scalars(query.offset((page - 1) * page_size).limit(page_size)).all()
+    return {"items": items, "total": total, "page": page, "page_size": page_size}
 @app.post("/api/services")
 def create_service(data: ServiceIn, db: Session = Depends(get_db), user: User = Depends(require_roles("admin"))):
     if data.health_status not in {"healthy","degraded","down"}: raise HTTPException(422,"Invalid health_status")
@@ -126,7 +142,8 @@ def update_service(service_id: int, data: ServiceIn, db: Session = Depends(get_d
 def delete_service(service_id:int, db:Session=Depends(get_db), user:User=Depends(require_roles("admin"))):
     obj=db.get(Service,service_id)
     if not obj: raise HTTPException(404,"Service not found")
-    if db.scalar(select(Incident).where(Incident.service_id==service_id)): raise HTTPException(409,"Service has incidents and cannot be deleted")
+    if db.scalar(select(Incident).where(Incident.service_id==service_id)) or db.scalar(select(Deployment).where(Deployment.service_id==service_id)):
+        raise HTTPException(409, "Service has incident or deployment history and cannot be deleted")
     db.delete(obj); db.commit(); return {"deleted":True}
 
 @app.get("/api/incidents")
@@ -175,8 +192,10 @@ async def ai_summary(incident_id:int,db:Session=Depends(get_db),user:User=Depend
 def deployments(page:int=1,page_size:int=20,service_id:int|None=None,db:Session=Depends(get_db),user:User=Depends(current_user)):
     page_params(page,page_size); q=select(Deployment)
     if service_id: q=q.where(Deployment.service_id==service_id)
+    total=db.scalar(select(func.count()).select_from(q.subquery())) or 0
     rows=db.scalars(q.order_by(Deployment.deployed_at.desc()).offset((page-1)*page_size).limit(page_size)).all()
-    return [{"id":d.id,"service_id":d.service_id,"service":d.service.name,"version":d.version,"environment":d.environment,"status":d.status,"deployed_by":d.deployed_by,"deployed_at":d.deployed_at} for d in rows]
+    items=[{"id":d.id,"service_id":d.service_id,"service":d.service.name,"version":d.version,"environment":d.environment,"status":d.status,"deployed_by":d.deployed_by,"deployed_at":d.deployed_at} for d in rows]
+    return {"items":items,"total":total,"page":page,"page_size":page_size}
 @app.post("/api/deployments")
 def create_deployment(data:DeploymentIn,db:Session=Depends(get_db),user:User=Depends(require_roles("admin","engineer"))):
     if data.status not in {"success","failed","in_progress"}: raise HTTPException(422,"Invalid deployment status")
@@ -185,10 +204,84 @@ def create_deployment(data:DeploymentIn,db:Session=Depends(get_db),user:User=Dep
 
 @app.get("/api/dashboard")
 def dashboard(db:Session=Depends(get_db),user:User=Depends(current_user)):
-    open_counts={s:db.scalar(select(func.count()).select_from(Incident).where(Incident.status=="open",Incident.severity==s)) or 0 for s in ["SEV1","SEV2","SEV3","SEV4"]}
+    open_counts={s:db.scalar(select(func.count()).select_from(Incident).where(Incident.status.in_(["open", "investigating"]),Incident.severity==s)) or 0 for s in ["SEV1","SEV2","SEV3","SEV4"]}
     health={s:db.scalar(select(func.count()).select_from(Service).where(Service.health_status==s)) or 0 for s in ["healthy","degraded","down"]}
     since=datetime.now(timezone.utc)-timedelta(days=7)
     deployments_7d=db.scalar(select(func.count()).select_from(Deployment).where(Deployment.deployed_at>=since)) or 0
     mttrs=db.scalars(select(Incident).where(Incident.resolved_at.is_not(None))).all()
     values=[((x.resolved_at.replace(tzinfo=timezone.utc) if x.resolved_at.tzinfo is None else x.resolved_at)-(x.created_at.replace(tzinfo=timezone.utc) if x.created_at.tzinfo is None else x.created_at)).total_seconds()/60 for x in mttrs]
     return {"open_incidents_by_severity":open_counts,"services_by_health":health,"deployments_last_7_days":deployments_7d,"average_mttr_minutes":round(sum(values)/len(values),2) if values else 0,"recent_incidents":[incident_dict(x) for x in db.scalars(select(Incident).order_by(Incident.created_at.desc()).limit(5)).all()]}
+
+
+# Additional management and incident collaboration endpoints.
+class IncidentEditIn(BaseModel):
+    title: str | None = Field(default=None, min_length=4, max_length=200)
+    description: str | None = Field(default=None, min_length=5, max_length=10000)
+    severity: str | None = None
+    assignee: str | None = Field(default=None, max_length=120)
+
+class CommentIn(BaseModel):
+    message: str = Field(min_length=1, max_length=2000)
+
+class UserCreateIn(BaseModel):
+    email: EmailStr
+    name: str = Field(min_length=2, max_length=120)
+    password: str = Field(min_length=12, max_length=72)
+    role: str = "engineer"
+
+@app.patch("/api/incidents/{incident_id}")
+def edit_incident(incident_id: int, data: IncidentEditIn, db: Session = Depends(get_db), user: User = Depends(require_roles("admin", "engineer"))):
+    incident = db.get(Incident, incident_id)
+    if not incident:
+        raise HTTPException(404, "Incident not found")
+    changes = data.model_dump(exclude_unset=True)
+    if "severity" in changes and changes["severity"] not in {"SEV1", "SEV2", "SEV3", "SEV4"}:
+        raise HTTPException(422, "Invalid severity")
+    for field, value in changes.items():
+        setattr(incident, field, value)
+    if changes:
+        db.add(IncidentUpdate(incident_id=incident.id, user_id=user.id, message="Incident details updated: " + ", ".join(sorted(changes))))
+    db.commit()
+    db.refresh(incident)
+    return incident_dict(incident)
+
+@app.post("/api/incidents/{incident_id}/comments")
+def comment_incident(incident_id: int, data: CommentIn, db: Session = Depends(get_db), user: User = Depends(require_roles("admin", "engineer"))):
+    incident = db.get(Incident, incident_id)
+    if not incident:
+        raise HTTPException(404, "Incident not found")
+    update = IncidentUpdate(incident_id=incident.id, user_id=user.id, message=data.message)
+    db.add(update)
+    db.commit()
+    db.refresh(update)
+    return {"id": update.id, "message": update.message, "created_at": update.created_at}
+
+@app.get("/api/users")
+def list_users(db: Session = Depends(get_db), user: User = Depends(require_roles("admin"))):
+    return [UserOut.model_validate(item).model_dump() for item in db.scalars(select(User).order_by(User.id)).all()]
+
+@app.post("/api/users", response_model=UserOut, status_code=201)
+def create_user(data: UserCreateIn, db: Session = Depends(get_db), user: User = Depends(require_roles("admin"))):
+    if data.role not in {"admin", "engineer", "viewer"}:
+        raise HTTPException(422, "Invalid role")
+    if db.scalar(select(User).where(User.email == data.email)):
+        raise HTTPException(409, "Email already registered")
+    created = User(email=data.email, name=data.name, password_hash=hash_password(data.password), role=data.role)
+    db.add(created)
+    db.commit()
+    db.refresh(created)
+    return created
+
+@app.patch("/api/users/{user_id}/role", response_model=UserOut)
+def change_user_role(user_id: int, role: str, db: Session = Depends(get_db), user: User = Depends(require_roles("admin"))):
+    target = db.get(User, user_id)
+    if not target:
+        raise HTTPException(404, "User not found")
+    if role not in {"admin", "engineer", "viewer"}:
+        raise HTTPException(422, "Invalid role")
+    if target.id == user.id and role != "admin":
+        raise HTTPException(409, "You cannot remove your own admin role")
+    target.role = role
+    db.commit()
+    db.refresh(target)
+    return target

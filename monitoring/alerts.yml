@@ -1,0 +1,11 @@
+groups:
+  - name: opspilot-availability
+    rules:
+      - alert: OpsPilotHigh5xxRate
+        expr: sum(rate(opspilot_http_requests_total{status=~"5.."}[5m])) / clamp_min(sum(rate(opspilot_http_requests_total[5m])), 1) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: OpsPilot 5xx rate is above 5% for five minutes
+          description: Investigate backend logs using request IDs and check PostgreSQL readiness.

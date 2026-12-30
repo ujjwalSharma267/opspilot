@@ -67,9 +67,13 @@ flowchart LR
 | PUT/DELETE | `/api/services/{id}` | Admin | Update / delete service |
 | GET/POST | `/api/incidents` | Auth / Engineer+ | Search/list / create incident |
 | GET | `/api/incidents/{id}` | Authenticated | Incident detail + timeline |
+| PATCH | `/api/incidents/{id}` | Engineer+ | Edit incident title, description, severity or assignee |
 | PATCH | `/api/incidents/{id}/status` | Engineer+ | Advance incident status |
+| POST | `/api/incidents/{id}/comments` | Engineer+ | Append a timeline comment |
 | POST | `/api/incidents/{id}/ai-summary` | Engineer+ | Generate summary/postmortem draft |
-| GET/POST | `/api/deployments` | Auth / Engineer+ | List / record deployments |
+| GET/POST | `/api/deployments` | Auth / Engineer+ | Paginated list / record deployments |
+| GET/POST | `/api/users` | Admin | List / create users |
+| PATCH | `/api/users/{id}/role` | Admin | Change a user role |
 | GET | `/api/dashboard` | Authenticated | KPI aggregates |
 
 List endpoints support pagination. Incidents support `search`, `status`, `severity`, `service_id`, `page` and `page_size` query parameters. FastAPI provides interactive OpenAPI documentation at `/docs`.
@@ -115,7 +119,7 @@ npm run build
 
 The direct frontend dependency versions are pinned in `package.json`. Generate and commit `frontend/package-lock.json` with `npm install` on a network-enabled machine before treating dependency resolution as fully reproducible; this build environment could not reach the npm registry.
 
-The provided tests cover health and a Viewer RBAC denial. Extend tests for full incident lifecycle, service CRUD, deployment creation, pagination, invalid transitions and AI mock output before production use.
+The automated tests cover health, seeded login, Viewer RBAC denial, incident creation and lifecycle, AI mock output, timeline comments, MTTR, invalid input and Admin user creation. The service and deployment APIs are also available for interactive testing through `/docs`.
 
 ## Container and Kubernetes
 
@@ -133,14 +137,14 @@ helm template opspilot helm/opspilot -f helm/opspilot/values-dev.yaml
 
 ## Terraform (plan/validate only)
 
-`infrastructure/terraform` describes a VPC, public/private subnets, security groups, private encrypted RDS PostgreSQL and ECR repositories. It is intentionally not applied to AWS, per the assignment ground rules. The database is private and permits 5432 only from the app security group. Before real use, add an actual application runtime (ECS/EKS), NAT/endpoints, IAM task/pod roles, TLS ingress, and a tightly scoped IAM deployment role.
+`infrastructure/terraform` describes a VPC, public/private subnets, NAT egress, security groups, private encrypted RDS PostgreSQL, ECR repositories and an ECS Fargate cluster with backend/frontend task definitions and services. ECS execution IAM is scoped to the two ECR repositories and CloudWatch log groups; the application task role has no extra permissions by default. It is intentionally not applied to AWS, per the assignment ground rules. The database is private and permits 5432 only from the app security group. Before any real apply, replace task-definition environment secrets with AWS Secrets Manager references, add an internet-facing ALB and TLS certificate, validate private subnet egress costs, and scope deployment permissions to the release workflow. The NAT gateway is included in the plan and would incur cost if applied.
 
 ```bash
 cd infrastructure/terraform
 terraform fmt -check -recursive
 terraform init -backend=false
 terraform validate
-terraform plan -var='db_password=temporary-plan-only-value'
+terraform plan -var='db_password=temporary-plan-only-value' -var='jwt_secret=temporary-plan-only-secret'
 ```
 
 Remote-state design for a real environment: encrypted/versioned S3 backend with public access blocked and DynamoDB state locking; bootstrap and secure the backend separately. Never commit `.tfstate`, `.tfvars` or credentials.
@@ -157,15 +161,15 @@ Proposed initial objectives (to be measured, not claims of achieved production p
 - Latency: 95% of read API requests under 500 ms over 30 days.
 - Error rate: fewer than 1% of non-4xx API responses over 30 days.
 
-Alert proposal: trigger a warning when the 5-minute server-side 5xx ratio exceeds 2% with at least 50 requests, and page only after sustained breach and service-owner confirmation. Metrics endpoint is exposed; request histogram/counter instrumentation should be extended with a Prometheus middleware and labels that avoid high-cardinality values.
+Alert proposal: `monitoring/alerts.yml` triggers a warning when the 5-minute server-side 5xx ratio exceeds 5% for five minutes. Request counters and latency histograms are exposed at `/metrics`; labels use route templates rather than raw IDs to avoid high cardinality.
 
 ## Security notes and trade-offs
 
 - Passwords are bcrypt-hashed; JWTs expire after 30 minutes; RBAC checks are enforced server-side.
 - CORS is restricted to configured frontend origins; security headers and basic in-process auth/AI rate limits are added; secrets are environment variables and `.env` is ignored.
-- Never log passwords, bearer tokens or full AI prompts. Add persistent audit events for every mutation, distributed rate limiting, CSP, refresh-token rotation, CSRF protection if cookie auth is introduced, and per-object authorization before production.
+- Never log passwords, bearer tokens or full AI prompts. The current rate limiter is in-process and intended for a single local instance; use a shared limiter for multiple replicas. Add persistent audit events for every mutation, refresh-token rotation, CSRF protection if cookie auth is introduced, and per-object authorization before production.
 - The demo's service ownership model is global (not multi-tenant), as requested. A Viewer can read all incident detail and cannot mutate resources.
-- For simplicity, service CRUD is admin-only. Incident state transitions are sequential and MTTR is captured on resolution.
+- Service CRUD and user administration are admin-only. Incident state transitions are sequential; engineers can edit incident details and append comments. MTTR is captured on resolution.
 - Database migrations are supplied in `backend/alembic`; Compose startup currently creates tables from SQLAlchemy metadata for a frictionless local bootstrap. Run Alembic migrations as the deployment migration step for managed environments.
 
 ## AI-use disclosure
