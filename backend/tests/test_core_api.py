@@ -12,8 +12,12 @@ def login(client, email, password):
 def test_incident_filters_pagination_and_event_timeline():
     with TestClient(app) as client:
         headers = login(client, "engineer@opspilot.dev", "EngineerDemo!2026")
-        assignee_id = client.get("/api/users/assignees", headers=headers).json()[0]["id"]
-        service_id = client.get("/api/services", headers=headers).json()["items"][0]["id"]
+        assignee_id = client.get("/api/users/assignees", headers=headers).json()[0][
+            "id"
+        ]
+        service_id = client.get("/api/services", headers=headers).json()["items"][0][
+            "id"
+        ]
         created = client.post(
             "/api/incidents",
             headers=headers,
@@ -49,7 +53,9 @@ def test_incident_filters_pagination_and_event_timeline():
 def test_deployment_status_filter_and_empty_mttr():
     with TestClient(app) as client:
         headers = login(client, "engineer@opspilot.dev", "EngineerDemo!2026")
-        service_id = client.get("/api/services", headers=headers).json()["items"][0]["id"]
+        service_id = client.get("/api/services", headers=headers).json()["items"][0][
+            "id"
+        ]
         created = client.post(
             "/api/deployments",
             headers=headers,
@@ -93,13 +99,43 @@ def test_viewer_is_blocked_from_all_core_writes():
             "health": service["health"],
         }
         results = [
-            client.post("/api/services", headers=viewer, json={**service_payload, "name": "Blocked service"}),
-            client.patch(f"/api/services/{service['id']}", headers=viewer, json=service_payload),
+            client.post(
+                "/api/services",
+                headers=viewer,
+                json={**service_payload, "name": "Blocked service"},
+            ),
+            client.patch(
+                f"/api/services/{service['id']}", headers=viewer, json=service_payload
+            ),
             client.delete(f"/api/services/{service['id']}", headers=viewer),
-            client.post("/api/incidents", headers=viewer, json={"title": "Blocked incident", "description": "Viewer write", "service_id": service["id"]}),
-            client.patch(f"/api/incidents/{incident['id']}", headers=viewer, json={"status": "investigating"}),
-            client.post(f"/api/incidents/{incident['id']}/events", headers=viewer, json={"message": "Blocked event"}),
-            client.post("/api/deployments", headers=viewer, json={"service_id": service["id"], "version": "blocked", "environment": "staging"}),
+            client.post(
+                "/api/incidents",
+                headers=viewer,
+                json={
+                    "title": "Blocked incident",
+                    "description": "Viewer write",
+                    "service_id": service["id"],
+                },
+            ),
+            client.patch(
+                f"/api/incidents/{incident['id']}",
+                headers=viewer,
+                json={"status": "investigating"},
+            ),
+            client.post(
+                f"/api/incidents/{incident['id']}/events",
+                headers=viewer,
+                json={"message": "Blocked event"},
+            ),
+            client.post(
+                "/api/deployments",
+                headers=viewer,
+                json={
+                    "service_id": service["id"],
+                    "version": "blocked",
+                    "environment": "staging",
+                },
+            ),
         ]
     assert [response.status_code for response in results] == [403] * len(results)
 
@@ -107,10 +143,20 @@ def test_viewer_is_blocked_from_all_core_writes():
 def test_service_name_can_repeat_across_environments_only():
     with TestClient(app) as client:
         admin = login(client, "admin@opspilot.dev", "AdminDemo!2026")
-        service = {"name": "Environment Scoped Service", "owner": "Platform", "health": "healthy"}
-        first = client.post("/api/services", headers=admin, json={**service, "environment": "dev"})
-        second = client.post("/api/services", headers=admin, json={**service, "environment": "staging"})
-        duplicate = client.post("/api/services", headers=admin, json={**service, "environment": "dev"})
+        service = {
+            "name": "Environment Scoped Service",
+            "owner": "Platform",
+            "health": "healthy",
+        }
+        first = client.post(
+            "/api/services", headers=admin, json={**service, "environment": "dev"}
+        )
+        second = client.post(
+            "/api/services", headers=admin, json={**service, "environment": "staging"}
+        )
+        duplicate = client.post(
+            "/api/services", headers=admin, json={**service, "environment": "dev"}
+        )
     assert first.status_code == 200
     assert second.status_code == 200
     assert duplicate.status_code == 409

@@ -1,85 +1,113 @@
-resource "aws_ecs_cluster" "main" {
-  name = "${var.project}-cluster"
-  setting {
-    name  = "containerInsights"
-    value = "enabled"
-  }
+data "aws_partition" "current" {}
+
+resource "aws_iam_role" "cluster" {
+  name = "${var.project}-eks-cluster"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Service = "eks.amazonaws.com" }
+      Action    = "sts:AssumeRole"
+    }]
+  })
 }
 
-resource "aws_iam_role" "execution" {
-  name = "${var.project}-ecs-execution"
-  assume_role_policy = jsonencode({ Version = "2012-10-17", Statement = [{ Effect = "Allow", Principal = { Service = "ecs-tasks.amazonaws.com" }, Action = "sts:AssumeRole" }] })
+resource "aws_iam_role_policy_attachment" "cluster" {
+  role       = aws_iam_role.cluster.name
+  policy_arn = "arn:${data.aws_partition.current.partition}:iam::aws:policy/AmazonEKSClusterPolicy"
 }
-resource "aws_iam_role_policy" "execution" {
-  name = "${var.project}-ecr-logs-pull"
-  role = aws_iam_role.execution.id
+
+resource "aws_eks_cluster" "main" {
+  name     = "${var.project}-cluster"
+  role_arn = aws_iam_role.cluster.arn
+  version  = var.kubernetes_version
+
+  access_config {
+    authentication_mode                         = "API_AND_CONFIG_MAP"
+    bootstrap_cluster_creator_admin_permissions = true
+  }
+  vpc_config {
+    subnet_ids              = var.private_subnet_ids
+    endpoint_private_access = true
+    endpoint_public_access  = false
+  }
+
+  depends_on = [aws_iam_role_policy_attachment.cluster]
+  tags       = { Name = "${var.project}-cluster" }
+}
+
+resource "aws_eks_addon" "vpc_cni" {
+  cluster_name                = aws_eks_cluster.main.name
+  addon_name                  = "vpc-cni"
+  resolve_conflicts_on_create = "OVERWRITE"
+  resolve_conflicts_on_update = "PRESERVE"
+  configuration_values        = jsonencode({ enableNetworkPolicy = "true" })
+}
+
+resource "aws_iam_role" "node" {
+  name = "${var.project}-eks-node"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Service = "ec2.amazonaws.com" }
+      Action    = "sts:AssumeRole"
+    }]
+  })
+}
+
+resource "aws_iam_role_policy_attachment" "node_worker" {
+  role       = aws_iam_role.node.name
+  policy_arn = "arn:${data.aws_partition.current.partition}:iam::aws:policy/AmazonEKSWorkerNodePolicy"
+}
+resource "aws_iam_role_policy_attachment" "node_cni" {
+  role       = aws_iam_role.node.name
+  policy_arn = "arn:${data.aws_partition.current.partition}:iam::aws:policy/AmazonEKS_CNI_Policy"
+}
+resource "aws_iam_role_policy" "node_ecr_pull" {
+  name = "${var.project}-ecr-pull"
+  role = aws_iam_role.node.id
   policy = jsonencode({
-    Version = "2012-10-17",
+    Version = "2012-10-17"
     Statement = [
-      { Effect = "Allow", Action = ["ecr:GetAuthorizationToken"], Resource = "*" },
-      { Effect = "Allow", Action = ["ecr:BatchCheckLayerAvailability", "ecr:GetDownloadUrlForLayer", "ecr:BatchGetImage"], Resource = [var.backend_repository_arn, var.frontend_repository_arn] },
-      { Effect = "Allow", Action = ["logs:CreateLogStream", "logs:PutLogEvents"], Resource = ["${aws_cloudwatch_log_group.backend.arn}:*", "${aws_cloudwatch_log_group.frontend.arn}:*"] }
+      {
+        Effect   = "Allow"
+        Action   = ["ecr:GetAuthorizationToken"]
+        Resource = "*"
+      },
+      {
+        Effect = "Allow"
+        Action = [
+          "ecr:BatchCheckLayerAvailability",
+          "ecr:BatchGetImage",
+          "ecr:GetDownloadUrlForLayer",
+        ]
+        Resource = [var.backend_repository_arn, var.frontend_repository_arn]
+      },
     ]
   })
 }
-resource "aws_iam_role" "task" {
-  name = "${var.project}-ecs-task"
-  assume_role_policy = jsonencode({ Version = "2012-10-17", Statement = [{ Effect = "Allow", Principal = { Service = "ecs-tasks.amazonaws.com" }, Action = "sts:AssumeRole" }] })
-}
 
-resource "aws_cloudwatch_log_group" "backend" {
-  name              = "/ecs/${var.project}/backend"
-  retention_in_days = 14
-}
-resource "aws_cloudwatch_log_group" "frontend" {
-  name              = "/ecs/${var.project}/frontend"
-  retention_in_days = 14
-}
+resource "aws_eks_node_group" "main" {
+  cluster_name    = aws_eks_cluster.main.name
+  node_group_name = "${var.project}-workers"
+  node_role_arn   = aws_iam_role.node.arn
+  subnet_ids      = var.private_subnet_ids
+  instance_types  = ["t3.medium"]
+  capacity_type   = "ON_DEMAND"
 
-resource "aws_ecs_task_definition" "backend" {
-  family = "${var.project}-backend"
-  requires_compatibilities = ["FARGATE"]
-  network_mode = "awsvpc"
-  cpu = 256
-  memory = 512
-  execution_role_arn = aws_iam_role.execution.arn
-  task_role_arn = aws_iam_role.task.arn
-  container_definitions = jsonencode([{ name = "backend", image = var.backend_image, essential = true, portMappings = [{ containerPort = 8000, protocol = "tcp" }], environment = [{ name = "DATABASE_URL", value = var.database_url }, { name = "JWT_SECRET", value = var.jwt_secret }, { name = "AI_MODE", value = "mock" }], logConfiguration = { logDriver = "awslogs", options = { "awslogs-group" = aws_cloudwatch_log_group.backend.name, "awslogs-region" = data.aws_region.current.name, "awslogs-stream-prefix" = "backend" } } }])
-}
-data "aws_region" "current" {}
-
-resource "aws_ecs_task_definition" "frontend" {
-  family = "${var.project}-frontend"
-  requires_compatibilities = ["FARGATE"]
-  network_mode = "awsvpc"
-  cpu = 256
-  memory = 512
-  execution_role_arn = aws_iam_role.execution.arn
-  task_role_arn = aws_iam_role.task.arn
-  container_definitions = jsonencode([{ name = "frontend", image = var.frontend_image, essential = true, portMappings = [{ containerPort = 8080, protocol = "tcp" }], logConfiguration = { logDriver = "awslogs", options = { "awslogs-group" = aws_cloudwatch_log_group.frontend.name, "awslogs-region" = data.aws_region.current.name, "awslogs-stream-prefix" = "frontend" } } }])
-}
-
-resource "aws_ecs_service" "backend" {
-  name = "${var.project}-backend"
-  cluster = aws_ecs_cluster.main.id
-  task_definition = aws_ecs_task_definition.backend.arn
-  desired_count = 1
-  launch_type = "FARGATE"
-  network_configuration {
-    subnets          = var.private_subnet_ids
-    security_groups  = [var.app_security_group_id]
-    assign_public_ip = false
+  scaling_config {
+    desired_size = 2
+    min_size     = 1
+    max_size     = 4
   }
-}
-resource "aws_ecs_service" "frontend" {
-  name = "${var.project}-frontend"
-  cluster = aws_ecs_cluster.main.id
-  task_definition = aws_ecs_task_definition.frontend.arn
-  desired_count = 1
-  launch_type = "FARGATE"
-  network_configuration {
-    subnets          = var.private_subnet_ids
-    security_groups  = [var.app_security_group_id]
-    assign_public_ip = false
-  }
+
+  update_config { max_unavailable = 1 }
+  depends_on = [
+    aws_iam_role_policy_attachment.node_worker,
+    aws_iam_role_policy_attachment.node_cni,
+    aws_iam_role_policy.node_ecr_pull,
+    aws_eks_addon.vpc_cni,
+  ]
+  tags = { Name = "${var.project}-workers" }
 }

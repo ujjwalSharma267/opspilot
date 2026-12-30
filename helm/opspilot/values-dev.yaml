@@ -1,4 +1,10 @@
-replicas: 1
+namespace: opspilot-dev
+replicas:
+  backend: 1
+  frontend: 1
+backend:
+  autoscaling:
+    enabled: false
 ingress:
   enabled: true
   host: opspilot.dev.local

@@ -3,7 +3,7 @@
 test: backend-test frontend-test
 
 backend-test:
-	docker compose run --rm backend pytest -q -p no:cacheprovider
+	docker compose run --rm backend-test
 
 frontend-test:
 	docker compose build frontend

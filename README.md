@@ -111,8 +111,9 @@ cd backend
 python -m venv .venv
 # Windows: .venv\\Scripts\\activate
 source .venv/bin/activate
-pip install -r requirements.txt
-ruff check app tests
+pip install -r requirements-dev.txt
+ruff check --select F app tests
+black --check app tests
 pytest -q
 ```
 
@@ -131,7 +132,7 @@ The automated tests cover health, seeded login, Viewer RBAC denial, incident cre
 - Multi-stage backend and frontend Dockerfiles; containers run as non-root users.
 - Compose includes PostgreSQL and backend health gating, an Nginx `/api` proxy, frontend health checks and persistent storage.
 - Helm chart under `helm/opspilot` contains frontend/backend Deployments and Services, Ingress, ConfigMap, Secret reference example, probes, resource requests/limits, HPA and a basic NetworkPolicy.
-- The chart expects a managed/external PostgreSQL database and a pre-created `opspilot-secrets` Secret. Do not apply `secret.example.yaml` with placeholder values.
+- The chart expects a managed/external PostgreSQL database and a pre-created `opspilot-secrets` Secret containing `DATABASE_URL` and `JWT_SECRET`; include `ANTHROPIC_API_KEY` only when real-provider mode is enabled. Populate it through an approved Secrets Manager integration. Secret values are not stored in Helm values. Its pre-install/pre-upgrade Job runs Alembic before the backend rollout; install a metrics server for HPA metrics.
 
 Validate locally when tools are installed:
 
@@ -142,21 +143,21 @@ helm template opspilot helm/opspilot -f helm/opspilot/values-dev.yaml
 
 ## Terraform (plan/validate only)
 
-`infrastructure/terraform` describes a VPC, public/private subnets, NAT egress, security groups, private encrypted RDS PostgreSQL, ECR repositories and an ECS Fargate cluster with backend/frontend task definitions and services. ECS execution IAM is scoped to the two ECR repositories and CloudWatch log groups; the application task role has no extra permissions by default. It is intentionally not applied to AWS, per the assignment ground rules. The database is private and permits 5432 only from the app security group. Before any real apply, replace task-definition environment secrets with AWS Secrets Manager references, add an internet-facing ALB and TLS certificate, validate private subnet egress costs, and scope deployment permissions to the release workflow. The NAT gateway is included in the plan and would incur cost if applied.
+`infrastructure/terraform` describes a VPC, public/private subnets with NAT egress, private EKS control plane and managed workers, ECR repositories, and encrypted private RDS PostgreSQL. RDS manages its master password in AWS Secrets Manager; the database security group accepts PostgreSQL only from the EKS cluster security group. The Kubernetes API endpoint is private. The configuration is validated but intentionally not applied to AWS. A real deployment requires a network path to the private cluster endpoint and an Ingress controller with TLS.
 
 ```bash
 cd infrastructure/terraform
 terraform fmt -check -recursive
 terraform init -backend=false
 terraform validate
-terraform plan -var='db_password=temporary-plan-only-value' -var='jwt_secret=temporary-plan-only-secret'
+terraform plan
 ```
 
-Remote-state design for a real environment: encrypted/versioned S3 backend with public access blocked and DynamoDB state locking; bootstrap and secure the backend separately. Never commit `.tfstate`, `.tfvars` or credentials.
+The plan command requires AWS credentials and inspects the configured account; it does not apply changes. The EKS managed node group, NAT gateway, and RDS instance incur cost if applied. Before a real apply, configure an encrypted and versioned S3 backend with public access blocked and DynamoDB state locking; bootstrap and secure that backend separately. Populate the chart's existing Kubernetes Secret from AWS Secrets Manager through an approved external-secrets integration. Never commit `.tfstate`, `.tfvars`, or credentials.
 
 ## CI/CD
 
-`.github/workflows/ci.yml` runs backend lint/tests, frontend build, Docker image builds, Trivy HIGH/CRITICAL scan gate and Gitleaks secret scanning. Image builds are push-disabled in this assignment workflow. To publish, add a protected release workflow using GitHub OIDC to assume a narrowly scoped AWS role (or GHCR permissions); do not put long-lived AWS keys in workflow YAML.
+`.github/workflows/ci.yml` runs backend lint/format/tests, frontend install/build, Helm lint/template, Terraform format/validation, Docker image builds, Trivy HIGH/CRITICAL scans, and Gitleaks. The scanned images are uploaded as a short-lived CI artifact; builds do not push to a registry. To publish, add a protected release workflow using GitHub OIDC to assume a narrowly scoped AWS role (or GHCR permissions); do not put long-lived AWS keys in workflow YAML.
 
 ## SLOs and alert proposal
 

@@ -1,7 +1,18 @@
-replicas: 3
-resources:
-  requests: {cpu: 250m, memory: 256Mi}
-  limits: {cpu: "1", memory: 1Gi}
+replicas:
+  backend: 3
+  frontend: 3
+backend:
+  resources:
+    requests: {cpu: 250m, memory: 256Mi}
+    limits: {cpu: "1", memory: 1Gi}
+  autoscaling:
+    enabled: true
+    minReplicas: 3
+    maxReplicas: 12
+frontend:
+  resources:
+    requests: {cpu: 100m, memory: 128Mi}
+    limits: {cpu: 500m, memory: 256Mi}
 ingress:
   enabled: true
   host: opspilot.example.com

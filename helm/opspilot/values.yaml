@@ -1,15 +1,38 @@
 namespace: opspilot
 image:
-  backend: ghcr.io/REPLACE_OWNER/opspilot-backend:latest
-  frontend: ghcr.io/REPLACE_OWNER/opspilot-frontend:latest
-replicas: 2
+  backend: ghcr.io/replace-owner/opspilot-backend:1.0.0
+  frontend: ghcr.io/replace-owner/opspilot-frontend:1.0.0
+  pullPolicy: IfNotPresent
+existingSecretName: opspilot-secrets
+ai:
+  mode: mock
+  model: claude-sonnet-5-6
+  timeoutSeconds: "12"
+replicas:
+  backend: 2
+  frontend: 2
 service:
   backendPort: 8000
   frontendPort: 8080
 ingress:
   enabled: true
   className: nginx
-  host: opspilot.local
-resources:
-  requests: {cpu: 100m, memory: 128Mi}
-  limits: {cpu: 500m, memory: 512Mi}
+  host: opspilot.example.com
+  tlsSecretName: ""
+backend:
+  resources:
+    requests: {cpu: 100m, memory: 128Mi}
+    limits: {cpu: 500m, memory: 512Mi}
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 6
+    targetCPUUtilizationPercentage: 70
+frontend:
+  resources:
+    requests: {cpu: 50m, memory: 64Mi}
+    limits: {cpu: 250m, memory: 128Mi}
+networkPolicy:
+  enabled: true
+migration:
+  backoffLimit: 3

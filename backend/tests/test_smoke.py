@@ -20,12 +20,20 @@ def test_health(client):
 
 
 def test_seeded_login_and_rbac(client):
-    response = client.post("/api/auth/login", json={"email": "viewer@opspilot.dev", "password": "ViewerDemo!2026"})
+    response = client.post(
+        "/api/auth/login",
+        json={"email": "viewer@opspilot.dev", "password": "ViewerDemo!2026"},
+    )
     assert response.status_code == 200
     token = response.json()["access_token"]
     denied = client.post(
         "/api/services",
         headers={"Authorization": f"Bearer {token}"},
-        json={"name": "Nope Service", "owner": "QA", "environment": "staging", "health_status": "healthy"},
+        json={
+            "name": "Nope Service",
+            "owner": "QA",
+            "environment": "staging",
+            "health_status": "healthy",
+        },
     )
     assert denied.status_code == 403

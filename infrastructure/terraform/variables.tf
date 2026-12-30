@@ -6,14 +6,8 @@ variable "project" {
   type    = string
   default = "opspilot"
 }
-variable "db_password" {
+variable "kubernetes_version" {
   type        = string
-  sensitive   = true
-  description = "Supply through TF_VAR_db_password; never commit a value."
-}
-
-variable "jwt_secret" {
-  type = string
-  sensitive = true
-  description = "Supply through TF_VAR_jwt_secret; never commit a value."
+  default     = "1.37"
+  description = "EKS Kubernetes minor version. Check AWS regional support before applying."
 }

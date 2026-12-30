@@ -1,20 +1,49 @@
 apiVersion: apps/v1
 kind: Deployment
-metadata: {name: opspilot-frontend, namespace: {{ .Values.namespace }}}
+metadata:
+  name: opspilot-frontend
+  namespace: {{ .Values.namespace }}
 spec:
-  replicas: {{ .Values.replicas }}
-  selector: {matchLabels: {app: opspilot-frontend}}
+  replicas: {{ .Values.replicas.frontend }}
+  selector:
+    matchLabels:
+      app: opspilot-frontend
   template:
-    metadata: {labels: {app: opspilot-frontend}}
+    metadata:
+      labels:
+        app: opspilot-frontend
     spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101
+        runAsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: frontend
           image: {{ .Values.image.frontend | quote }}
-          ports: [{containerPort: 8080}]
-          readinessProbe: {httpGet: {path: /, port: 8080}, initialDelaySeconds: 5, periodSeconds: 10}
-          livenessProbe: {httpGet: {path: /, port: 8080}, initialDelaySeconds: 10, periodSeconds: 20}
-          resources: {{- toYaml .Values.resources | nindent 12 }}
-          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, runAsNonRoot: true, runAsUser: 101, capabilities: {drop: [ALL]}}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.service.frontendPort }}
+              protocol: TCP
+          readinessProbe:
+            httpGet: {path: /, port: http}
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet: {path: /, port: http}
+            initialDelaySeconds: 10
+            periodSeconds: 20
+            timeoutSeconds: 3
+          resources:
+            {{- toYaml .Values.frontend.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
           volumeMounts:
             - {name: nginx-cache, mountPath: /var/cache/nginx}
             - {name: nginx-run, mountPath: /var/run}
@@ -26,7 +55,15 @@ spec:
 ---
 apiVersion: v1
 kind: Service
-metadata: {name: opspilot-frontend, namespace: {{ .Values.namespace }}}
+metadata:
+  name: opspilot-frontend
+  namespace: {{ .Values.namespace }}
 spec:
-  selector: {app: opspilot-frontend}
-  ports: [{port: 8080, targetPort: 8080}]
+  type: ClusterIP
+  selector:
+    app: opspilot-frontend
+  ports:
+    - name: http
+      port: {{ .Values.service.frontendPort }}
+      targetPort: http
+      protocol: TCP

@@ -55,9 +55,15 @@ def test_uuid_migration_preserves_core_records(tmp_path, monkeypatch):
     with engine.connect() as connection:
         user = connection.execute(text("SELECT id, full_name FROM users")).one()
         service = connection.execute(text("SELECT id, environment FROM services")).one()
-        incident = connection.execute(text("SELECT id, service_id, assignee_id FROM incidents")).one()
-        event = connection.execute(text("SELECT incident_id, author_id, body FROM incident_events")).one()
-        deployment = connection.execute(text("SELECT service_id, deployed_by_id, status FROM deployments")).one()
+        incident = connection.execute(
+            text("SELECT id, service_id, assignee_id FROM incidents")
+        ).one()
+        event = connection.execute(
+            text("SELECT incident_id, author_id, body FROM incident_events")
+        ).one()
+        deployment = connection.execute(
+            text("SELECT service_id, deployed_by_id, status FROM deployments")
+        ).one()
 
     assert UUID(user.id) and user.full_name == "Admin Example"
     assert UUID(service.id) and service.environment == "prod"

@@ -1,6 +1,6 @@
 services:
   db:
-    image: postgres:16.6-alpine
+    image: postgres:16.16-alpine3.24@sha256:42914b05f8e415ea80eb523e0e969468b03c9275dbe9de3fe7d465d2b0f3b7c9
     environment:
       POSTGRES_DB: opspilot
       POSTGRES_USER: opspilot
@@ -31,6 +31,17 @@ services:
       interval: 10s
       timeout: 3s
       retries: 10
+    networks: [internal]
+  backend-test:
+    build:
+      context: ./backend
+      target: test
+    environment:
+      DATABASE_URL: postgresql+psycopg://opspilot:${POSTGRES_PASSWORD:-local_demo_db_password}@db:5432/opspilot
+      JWT_SECRET: ${JWT_SECRET:-local_only_change_this_secret_please_123456}
+      AI_MODE: mock
+    depends_on: {db: {condition: service_healthy}}
+    profiles: [test]
     networks: [internal]
   frontend:
     build: {context: ./frontend, args: {VITE_API_URL: ""}}

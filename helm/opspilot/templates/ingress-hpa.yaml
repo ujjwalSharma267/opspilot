@@ -1,26 +1,45 @@
 {{- if .Values.ingress.enabled }}
 apiVersion: networking.k8s.io/v1
 kind: Ingress
-metadata: {name: opspilot, namespace: {{ .Values.namespace }}}
+metadata:
+  name: opspilot
+  namespace: {{ .Values.namespace }}
 spec:
   ingressClassName: {{ .Values.ingress.className }}
+  {{- if .Values.ingress.tlsSecretName }}
+  tls:
+    - hosts: [{{ .Values.ingress.host | quote }}]
+      secretName: {{ .Values.ingress.tlsSecretName }}
+  {{- end }}
   rules:
-    - host: {{ .Values.ingress.host }}
+    - host: {{ .Values.ingress.host | quote }}
       http:
         paths:
           - path: /api
             pathType: Prefix
-            backend: {service: {name: opspilot-backend, port: {number: 8000}}}
+            backend:
+              service: {name: opspilot-backend, port: {number: {{ .Values.service.backendPort }}}}
           - path: /
             pathType: Prefix
-            backend: {service: {name: opspilot-frontend, port: {number: 8080}}}
+            backend:
+              service: {name: opspilot-frontend, port: {number: {{ .Values.service.frontendPort }}}}
 {{- end }}
+{{- if .Values.backend.autoscaling.enabled }}
 ---
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
-metadata: {name: opspilot-backend, namespace: {{ .Values.namespace }}}
+metadata:
+  name: opspilot-backend
+  namespace: {{ .Values.namespace }}
 spec:
   scaleTargetRef: {apiVersion: apps/v1, kind: Deployment, name: opspilot-backend}
-  minReplicas: 1
-  maxReplicas: 5
-  metrics: [{type: Resource, resource: {name: cpu, target: {type: Utilization, averageUtilization: 70}}}]
+  minReplicas: {{ .Values.backend.autoscaling.minReplicas }}
+  maxReplicas: {{ .Values.backend.autoscaling.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.backend.autoscaling.targetCPUUtilizationPercentage }}
+{{- end }}

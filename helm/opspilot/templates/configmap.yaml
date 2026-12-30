@@ -4,5 +4,7 @@ metadata:
   name: opspilot-config
   namespace: {{ .Values.namespace }}
 data:
-  AI_MODE: "mock"
-  CORS_ORIGINS: "https://{{ .Values.ingress.host }}"
+  AI_MODE: {{ .Values.ai.mode | quote }}
+  AI_MODEL: {{ .Values.ai.model | quote }}
+  AI_TIMEOUT_SECONDS: {{ .Values.ai.timeoutSeconds | quote }}
+  CORS_ORIGINS: {{ printf "https://%s" .Values.ingress.host | quote }}
