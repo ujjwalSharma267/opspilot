@@ -11,6 +11,7 @@ Requirements: Docker Engine and Docker Compose v2.
 ```bash
 cp .env.example .env
 # Optional: change POSTGRES_PASSWORD and JWT_SECRET in .env
+# Optional: change BACKEND_HOST_PORT or FRONTEND_HOST_PORT if local ports are occupied
 docker compose up --build
 ```
 

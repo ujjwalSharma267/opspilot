@@ -25,7 +25,7 @@ services:
       AI_INPUT_USD_PER_1M: ${AI_INPUT_USD_PER_1M:-2}
       AI_OUTPUT_USD_PER_1M: ${AI_OUTPUT_USD_PER_1M:-10}
     depends_on: {db: {condition: service_healthy}}
-    ports: ["8000:8000"]
+    ports: ["${BACKEND_HOST_PORT:-8000}:8000"]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready')"]
       interval: 10s
@@ -35,7 +35,7 @@ services:
   frontend:
     build: {context: ./frontend, args: {VITE_API_URL: ""}}
     depends_on: {backend: {condition: service_healthy}}
-    ports: ["8080:8080"]
+    ports: ["${FRONTEND_HOST_PORT:-8080}:8080"]
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/"]
       interval: 10s
