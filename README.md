@@ -100,6 +100,12 @@ AI_TIMEOUT_SECONDS=12
 Backend (Python 3.12 recommended):
 
 ```bash
+make test
+```
+
+`make test` runs the backend suite and builds the frontend image with `npm ci` from the committed lockfile. To run the checks separately:
+
+```bash
 cd backend
 python -m venv .venv
 # Windows: .venv\\Scripts\\activate
@@ -113,18 +119,16 @@ Frontend:
 
 ```bash
 cd frontend
-npm install
+npm ci
 npm run build
 ```
-
-The direct frontend dependency versions are pinned in `package.json`. Generate and commit `frontend/package-lock.json` with `npm install` on a network-enabled machine before treating dependency resolution as fully reproducible; this build environment could not reach the npm registry.
 
 The automated tests cover health, seeded login, Viewer RBAC denial, incident creation and lifecycle, AI mock output, timeline comments, MTTR, invalid input and Admin user creation. The service and deployment APIs are also available for interactive testing through `/docs`.
 
 ## Container and Kubernetes
 
 - Multi-stage backend and frontend Dockerfiles; containers run as non-root users.
-- Compose includes PostgreSQL health gating and persistent storage.
+- Compose includes PostgreSQL and backend health gating, an Nginx `/api` proxy, frontend health checks and persistent storage.
 - Helm chart under `helm/opspilot` contains frontend/backend Deployments and Services, Ingress, ConfigMap, Secret reference example, probes, resource requests/limits, HPA and a basic NetworkPolicy.
 - The chart expects a managed/external PostgreSQL database and a pre-created `opspilot-secrets` Secret. Do not apply `secret.example.yaml` with placeholder values.
 
@@ -170,7 +174,7 @@ Alert proposal: `monitoring/alerts.yml` triggers a warning when the 5-minute ser
 - Never log passwords, bearer tokens or full AI prompts. The current rate limiter is in-process and intended for a single local instance; use a shared limiter for multiple replicas. Add persistent audit events for every mutation, refresh-token rotation, CSRF protection if cookie auth is introduced, and per-object authorization before production.
 - The demo's service ownership model is global (not multi-tenant), as requested. A Viewer can read all incident detail and cannot mutate resources.
 - Service CRUD and user administration are admin-only. Incident state transitions are sequential; engineers can edit incident details and append comments. MTTR is captured on resolution.
-- Database migrations are supplied in `backend/alembic`; Compose startup currently creates tables from SQLAlchemy metadata for a frictionless local bootstrap. Run Alembic migrations as the deployment migration step for managed environments.
+- Database migrations are supplied in `backend/alembic`; the backend container runs `alembic upgrade head` before starting the API. SQLAlchemy metadata creation remains available for local tests and bootstrap.
 
 ## AI-use disclosure
 
