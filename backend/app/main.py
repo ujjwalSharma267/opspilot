@@ -13,7 +13,7 @@ from sqlalchemy import select, func
 from .database import Base, engine, get_db
 from .models import User, Service, Incident, IncidentEvent, Deployment
 from .security import hash_password, verify_password, create_token, current_user, require_roles
-from .ai.service import generate_incident_draft
+from .ai.service import AIProviderError, AIRequest, generate_incident_draft
 
 from prometheus_client import Counter, Histogram, CONTENT_TYPE_LATEST, generate_latest
 REQUESTS = Counter("opspilot_http_requests_total", "HTTP requests", ["method", "path", "status"])
@@ -245,11 +245,14 @@ def update_incident(incident_id:UUID,data:StatusIn,db:Session=Depends(get_db),us
     if not x: raise HTTPException(404,"Incident not found")
     return transition_incident(x,data.status,data.message,db,user)
 @app.post("/api/incidents/{incident_id}/ai-summary")
-async def ai_summary(incident_id:UUID,db:Session=Depends(get_db),user:User=Depends(require_roles("admin","engineer"))):
+async def ai_summary(incident_id:UUID,data:AIRequest,db:Session=Depends(get_db),user:User=Depends(require_roles("admin","engineer"))):
     x=db.get(Incident,incident_id)
     if not x: raise HTTPException(404,"Incident not found")
-    try: return await generate_incident_draft({"title":x.title,"description":x.description,"severity":x.severity,"status":x.status,"service":x.service.name})
-    except Exception: raise HTTPException(503,"AI provider unavailable; retry or set AI_MODE=mock")
+    try:
+        return await generate_incident_draft({"title":x.title,"description":x.description,"severity":x.severity,"status":x.status,"service":x.service.name,"timeline":[{"kind":event.kind,"body":event.body,"created_at":event.created_at.isoformat()} for event in x.events]}, data.type)
+    except AIProviderError as exc:
+        logger.warning("AI draft failed reason=%s", str(exc))
+        raise HTTPException(502,"AI draft unavailable; retry or use mock mode")
 
 @app.get("/api/deployments")
 def deployments(page:int=1,size:int=20,page_size:int|None=None,service_id:UUID|None=None,db:Session=Depends(get_db),user:User=Depends(current_user)):

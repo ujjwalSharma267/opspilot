@@ -27,8 +27,11 @@ def test_incident_lifecycle_ai_and_mttr(client):
     })
     assert created.status_code == 200
     incident_id = created.json()["id"]
-    draft = client.post(f"/api/incidents/{incident_id}/ai-summary", headers=headers)
+    draft = client.post(f"/api/incidents/{incident_id}/ai-summary", headers=headers, json={"type": "summary"})
     assert draft.status_code == 200 and draft.json()["mode"] == "mock"
+    assert draft.json()["type"] == "summary" and "summary" in draft.json()
+    postmortem = client.post(f"/api/incidents/{incident_id}/ai-summary", headers=headers, json={"type": "postmortem"})
+    assert postmortem.status_code == 200 and postmortem.json()["postmortem"]["action_items"]
     comment = client.post(f"/api/incidents/{incident_id}/comments", headers=headers, json={"message": "Checked application logs."})
     assert comment.status_code == 200
     assert client.patch(f"/api/incidents/{incident_id}/status", headers=headers, json={"status":"investigating","message":"Triage started"}).status_code == 200

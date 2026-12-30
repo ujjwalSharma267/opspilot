@@ -18,7 +18,7 @@ type Incident = { id: string; title: string; description: string; severity: 'SEV
 type Deployment = { id: string; service_id: string; service: string; version: string; environment: string; status: 'pending' | 'succeeded' | 'failed' | 'rolled_back'; deployed_by_id: string | null; deployed_by: string; deployed_at: string };
 type Dashboard = { open_incidents_by_severity: Record<string, number>; services_by_health: Record<string, number>; deployments_last_7_days: number; average_mttr_minutes: number | null; recent_incidents: Incident[] };
 type Page<T> = { items: T[]; total: number; page: number; size: number };
-type Draft = { mode: string; summary: string; postmortem: { impact: string; timeline: string[]; likely_root_cause: string; action_items: string[] }; estimated_cost_usd?: number };
+type Draft = { type: 'summary' | 'postmortem'; mode: string; summary?: string; postmortem?: { impact: string; timeline: string[]; likely_root_cause: string; action_items: string[] }; estimated_cost_usd?: number };
 
 class ApiError extends Error {
   status: number;
@@ -176,15 +176,15 @@ function IncidentTable({ rows, role, onAI }: { rows: Incident[]; role: Role; onA
 
 function useAI() {
   const { token } = useWorkspace();
-  return useMutation({ mutationFn: (id: string) => api<Draft>(`/api/incidents/${id}/ai-summary`, token, { method: 'POST' }) });
+  return useMutation({ mutationFn: ({ id, type }: { id: string; type: Draft['type'] }) => api<Draft>(`/api/incidents/${id}/ai-summary`, token, { method: 'POST', body: JSON.stringify({ type }) }) });
 }
 function DraftDialog({ draft, close }: { draft: Draft; close: () => void }) {
   return <div className="modalback" onClick={close}><section className="modal" role="dialog" aria-modal="true" aria-labelledby="draft-heading" onClick={(event) => event.stopPropagation()}>
     <div className="rowhead"><h2 id="draft-heading"><Sparkles /> AI draft: needs human review</h2><button className="iconbtn" aria-label="Close draft" onClick={close}><X /></button></div>
     <span className="pill healthy">{draft.mode} · HUMAN REVIEW REQUIRED</span>
-    <h3>Summary</h3><p>{draft.summary}</p>
-    <h3>Draft postmortem</h3><b>Impact</b><p>{draft.postmortem.impact}</p><b>Timeline</b><ul>{draft.postmortem.timeline.map((item, index) => <li key={index}>{item}</li>)}</ul>
-    <b>Likely root cause</b><p>{draft.postmortem.likely_root_cause}</p><b>Action items</b><ul>{draft.postmortem.action_items.map((item, index) => <li key={index}>{item}</li>)}</ul>
+    {draft.summary && <><h3>Summary</h3><p>{draft.summary}</p></>}
+    {draft.postmortem && <><h3>Draft postmortem</h3><b>Impact</b><p>{draft.postmortem.impact}</p><b>Timeline</b><ul>{draft.postmortem.timeline.map((item, index) => <li key={index}>{item}</li>)}</ul>
+    <b>Likely root cause</b><p>{draft.postmortem.likely_root_cause}</p><b>Action items</b><ul>{draft.postmortem.action_items.map((item, index) => <li key={index}>{item}</li>)}</ul></>}
     <small>AI output is a draft. Verify claims before sharing.</small>
   </section></div>;
 }
@@ -209,7 +209,7 @@ function DashboardPage() {
         <section className="panel"><h3>Open incidents by severity</h3><ResponsiveContainer width="100%" height={230}><BarChart data={Object.entries(dashboard.data.open_incidents_by_severity).map(([name, value]) => ({ name, value }))}><XAxis dataKey="name" /><YAxis allowDecimals={false} /><Tooltip /><Bar dataKey="value" fill="#18a999" radius={[5, 5, 0, 0]} /></BarChart></ResponsiveContainer></section>
         <section className="panel"><h3>Service health</h3><ResponsiveContainer width="100%" height={230}><PieChart><Pie data={Object.entries(dashboard.data.services_by_health).map(([name, value]) => ({ name, value }))} dataKey="value" nameKey="name" outerRadius={78} label>{Object.keys(dashboard.data.services_by_health).map((name, index) => <Cell key={name} fill={['#18a999', '#e8a23b', '#df5d66'][index]} />)}</Pie><Tooltip /></PieChart></ResponsiveContainer></section>
       </div>
-      <section className="panel"><div className="rowhead"><h3>Recent incidents</h3><Link to="/incidents">View incident register</Link></div><IncidentTable rows={dashboard.data.recent_incidents} role={user.role} onAI={(incident) => ai.mutate(incident.id, { onSuccess: setDraft })} />{ai.error && <ErrorNotice message={ai.error.message} />}</section>
+      <section className="panel"><div className="rowhead"><h3>Recent incidents</h3><Link to="/incidents">View incident register</Link></div><IncidentTable rows={dashboard.data.recent_incidents} role={user.role} onAI={(incident) => ai.mutate({ id: incident.id, type: 'summary' }, { onSuccess: setDraft })} />{ai.error && <ErrorNotice message={ai.error.message} />}</section>
     </>}
     {!dashboard.data && !dashboard.isPending && !dashboard.error && <QueryState loading={false} error={null} empty />}
     {draft && <DraftDialog draft={draft} close={() => setDraft(null)} />}
@@ -255,7 +255,7 @@ function IncidentsPage() {
       <select aria-label="Filter by severity" value={severity} onChange={(event) => { setSeverity(event.target.value); setPage(1); }}><option value="">All severities</option>{['SEV1', 'SEV2', 'SEV3', 'SEV4'].map((item) => <option key={item}>{item}</option>)}</select>
       <select aria-label="Filter by service" value={serviceId} onChange={(event) => { setServiceId(event.target.value); setPage(1); }}><option value="">All services</option>{services.data?.items.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select>
     </div></div>
-    <QueryState loading={incidents.isPending} error={incidents.error}>{incidents.data && <><IncidentTable rows={incidents.data.items} role={user.role} onAI={(incident) => ai.mutate(incident.id, { onSuccess: setDraft })} />{incidents.data.total > 0 && <Pagination page={page} lastPage={lastPage} setPage={setPage} total={incidents.data.total} />}</>}</QueryState>
+    <QueryState loading={incidents.isPending} error={incidents.error}>{incidents.data && <><IncidentTable rows={incidents.data.items} role={user.role} onAI={(incident) => ai.mutate({ id: incident.id, type: 'summary' }, { onSuccess: setDraft })} />{incidents.data.total > 0 && <Pagination page={page} lastPage={lastPage} setPage={setPage} total={incidents.data.total} />}</>}</QueryState>
     {ai.error && <ErrorNotice message={ai.error.message} />}</section>
     {user.role !== 'viewer' && <section className="panel"><h3><Plus size={17} />Record an incident</h3>
       {services.error && <ErrorNotice message={services.error.message} />}
@@ -300,7 +300,7 @@ function IncidentDetailPage() {
       <section className="panel"><div className="rowhead"><h2>{detail.data.title}</h2><span className={`pill ${detail.data.severity.toLowerCase()}`}>{detail.data.severity}</span></div>
         <p>{detail.data.description}</p><div className="detail-grid"><p><b>Service</b><span>{detail.data.service}</span></p><p><b>Status</b><span>{detail.data.status}</span></p><p><b>Assignee</b><span>{detail.data.assignee ?? 'Unassigned'}</span></p><p><b>MTTR</b><span>{detail.data.mttr_minutes == null ? 'Not resolved' : `${detail.data.mttr_minutes} minutes`}</span></p><p><b>Created</b><span>{new Date(detail.data.created_at).toLocaleString()}</span></p></div>
         {user.role !== 'viewer' && nextStatus[detail.data.status] && <button className="primary" disabled={transition.isPending} onClick={() => transition.mutate(nextStatus[detail.data.status]!)}>Move to {nextStatus[detail.data.status]}</button>}
-        {user.role !== 'viewer' && <button className="secondary ai-button" disabled={ai.isPending} onClick={() => ai.mutate(id, { onSuccess: setDraft })}><Sparkles size={16} />{ai.isPending ? 'Drafting…' : 'Draft summary and postmortem'}</button>}
+        {user.role !== 'viewer' && <><button className="secondary ai-button" disabled={ai.isPending} onClick={() => ai.mutate({ id, type: 'summary' }, { onSuccess: setDraft })}><Sparkles size={16} />Draft summary</button><button className="secondary ai-button" disabled={ai.isPending} onClick={() => ai.mutate({ id, type: 'postmortem' }, { onSuccess: setDraft })}><Sparkles size={16} />Draft postmortem</button></>}
       </section>
       {transition.error && <ErrorNotice message={transition.error.message} />}{ai.error && <ErrorNotice message={ai.error.message} />}
       <section className="panel"><h3>Incident timeline</h3><ul className="timeline"><li><span className="timeline-dot" /><div><b>Incident created</b><small>{new Date(detail.data.created_at).toLocaleString()}</small></div></li>{detail.data.timeline.map((item) => <li key={item.id}><span className="timeline-dot" /><div><b>{item.kind === 'status_change' ? `Status: ${item.old_status} → ${item.new_status}` : item.kind === 'edit' ? 'Incident updated' : 'Comment'}</b><p>{item.body}</p><small>{new Date(item.created_at).toLocaleString()}</small></div></li>)}</ul>
