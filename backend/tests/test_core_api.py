@@ -12,6 +12,7 @@ def login(client, email, password):
 def test_incident_filters_pagination_and_event_timeline():
     with TestClient(app) as client:
         headers = login(client, "engineer@opspilot.dev", "EngineerDemo!2026")
+        assignee_id = client.get("/api/users/assignees", headers=headers).json()[0]["id"]
         service_id = client.get("/api/services", headers=headers).json()["items"][0]["id"]
         created = client.post(
             "/api/incidents",
@@ -21,10 +22,12 @@ def test_incident_filters_pagination_and_event_timeline():
                 "description": "A test incident for list filters.",
                 "severity": "SEV2",
                 "service_id": service_id,
+                "assignee_id": assignee_id,
             },
         )
         assert created.status_code == 200
         incident_id = created.json()["id"]
+        assert created.json()["assignee_id"] == assignee_id
         event = client.post(
             f"/api/incidents/{incident_id}/events",
             headers=headers,
@@ -58,6 +61,8 @@ def test_deployment_status_filter_and_empty_mttr():
             },
         )
         assert created.status_code == 200
+        identity = client.get("/api/auth/me", headers=headers).json()
+        assert created.json()["deployed_by_id"] == identity["id"]
         history = client.get(
             f"/api/deployments?service_id={service_id}&page=1&size=1", headers=headers
         )
@@ -97,3 +102,15 @@ def test_viewer_is_blocked_from_all_core_writes():
             client.post("/api/deployments", headers=viewer, json={"service_id": service["id"], "version": "blocked", "environment": "staging"}),
         ]
     assert [response.status_code for response in results] == [403] * len(results)
+
+
+def test_service_name_can_repeat_across_environments_only():
+    with TestClient(app) as client:
+        admin = login(client, "admin@opspilot.dev", "AdminDemo!2026")
+        service = {"name": "Environment Scoped Service", "owner": "Platform", "health": "healthy"}
+        first = client.post("/api/services", headers=admin, json={**service, "environment": "dev"})
+        second = client.post("/api/services", headers=admin, json={**service, "environment": "staging"})
+        duplicate = client.post("/api/services", headers=admin, json={**service, "environment": "dev"})
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert duplicate.status_code == 409
