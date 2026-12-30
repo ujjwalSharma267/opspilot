@@ -12,13 +12,13 @@ def client():
     with TestClient(app) as test_client:
         yield test_client
 
-def auth(email="engineer@opspilot.local", password="EngineerDemo!2026"):
+def auth(client, email="engineer@opspilot.dev", password="EngineerDemo!2026"):
     response = client.post("/api/auth/login", json={"email": email, "password": password})
     assert response.status_code == 200
     return {"Authorization": f"Bearer {response.json()['access_token']}"}
 
 def test_incident_lifecycle_ai_and_mttr(client):
-    headers = auth()
+    headers = auth(client)
     services = client.get("/api/services", headers=headers).json()["items"]
     created = client.post("/api/incidents", headers=headers, json={
         "title": "Checkout API elevated latency",
@@ -32,47 +32,53 @@ def test_incident_lifecycle_ai_and_mttr(client):
     comment = client.post(f"/api/incidents/{incident_id}/comments", headers=headers, json={"message": "Checked application logs."})
     assert comment.status_code == 200
     assert client.patch(f"/api/incidents/{incident_id}/status", headers=headers, json={"status":"investigating","message":"Triage started"}).status_code == 200
+    assert client.patch(f"/api/incidents/{incident_id}/status", headers=headers, json={"status":"closed","message":"Skip transition"}).status_code == 422
     resolved = client.patch(f"/api/incidents/{incident_id}/status", headers=headers, json={"status":"resolved","message":"Mitigation verified"})
     assert resolved.status_code == 200
     assert resolved.json()["mttr_minutes"] is not None
-    assert len(resolved.json()["updates"]) >= 3
+    assert len(resolved.json()["timeline"]) >= 3
+    closed = client.patch(f"/api/incidents/{incident_id}", headers=headers, json={"status": "closed"})
+    assert closed.status_code == 200 and closed.json()["closed_at"] is not None
 
 def test_viewer_cannot_mutate_and_can_read_dashboard(client):
-    headers = auth("viewer@opspilot.local", "ViewerDemo!2026")
+    headers = auth(client, "viewer@opspilot.dev", "ViewerDemo!2026")
     assert client.get("/api/dashboard", headers=headers).status_code == 200
-    assert client.post("/api/deployments", headers=headers, json={"service_id":1,"version":"abc123","environment":"test","status":"success"}).status_code == 403
+    service_id = client.get("/api/services", headers=headers).json()["items"][0]["id"]
+    assert client.post("/api/deployments", headers=headers, json={"service_id":service_id,"version":"abc123","environment":"staging","status":"succeeded"}).status_code == 403
 
 def test_invalid_incident_payload_returns_consistent_422(client):
-    response = client.post("/api/incidents", headers=auth(), json={"title":"x","description":"x","severity":"SEV9","service_id":999})
+    response = client.post("/api/incidents", headers=auth(client), json={"title":"x","description":"x","severity":"SEV9","service_id":999})
     assert response.status_code == 422
     assert response.json()["error"]["code"] == "validation_error"
 
 def test_admin_can_manage_users(client):
-    headers = auth("admin@opspilot.local", "AdminDemo!2026")
-    response = client.post("/api/users", headers=headers, json={"email":"new.viewer@opspilot.local","name":"New Viewer","password":"ViewerPassword!2026","role":"viewer"})
+    headers = auth(client, "admin@opspilot.dev", "AdminDemo!2026")
+    response = client.post("/api/users", headers=headers, json={"email":"new.viewer@opspilot.dev","name":"New Viewer","password":"ViewerPassword!2026","role":"viewer"})
     assert response.status_code == 201
     assert response.json()["role"] == "viewer"
 
 
 def test_admin_service_crud_and_deployment_history(client):
-    headers = auth("admin@opspilot.local", "AdminDemo!2026")
+    headers = auth(client, "admin@opspilot.dev", "AdminDemo!2026")
     service = client.post(
         "/api/services",
         headers=headers,
-        json={"name": "QA Integration Service", "owner": "QA", "environment": "test", "health_status": "healthy"},
+        json={"name": "QA Integration Service", "owner": "QA", "environment": "staging", "health_status": "healthy"},
     )
     assert service.status_code == 200
     service_id = service.json()["id"]
-    updated = client.put(
+    assert client.get(f"/api/services/{service_id}", headers=headers).json()["environment"] == "staging"
+    updated = client.patch(
         f"/api/services/{service_id}",
         headers=headers,
-        json={"name": "QA Integration Service", "owner": "Platform QA", "environment": "test", "health_status": "degraded"},
+        json={"name": "QA Integration Service", "owner": "Platform QA", "environment": "staging", "health_status": "degraded"},
     )
     assert updated.status_code == 200
+    assert updated.json()["health"] == "degraded"
     deployment = client.post(
         "/api/deployments",
         headers=headers,
-        json={"service_id": service_id, "version": "abc1234", "environment": "test", "status": "success"},
+        json={"service_id": service_id, "version": "abc1234", "environment": "staging", "status": "succeeded"},
     )
     assert deployment.status_code == 200
     history = client.get(f"/api/deployments?service_id={service_id}", headers=headers)

@@ -27,9 +27,9 @@ The database is persisted in the `postgres_data` named volume. To reset demo dat
 
 | Role | Email | Password |
 |---|---|---|
-| Admin | `admin@opspilot.local` | `AdminDemo!2026` |
-| Engineer | `engineer@opspilot.local` | `EngineerDemo!2026` |
-| Viewer | `viewer@opspilot.local` | `ViewerDemo!2026` |
+| Admin | `admin@opspilot.dev` | `AdminDemo!2026` |
+| Engineer | `engineer@opspilot.dev` | `EngineerDemo!2026` |
+| Viewer | `viewer@opspilot.dev` | `ViewerDemo!2026` |
 
 These credentials are for this local demo only. Do not reuse them outside the assignment. Admin can manage services; engineers can create/update/resolve incidents and record deployments; viewers have read-only access. Role checks are enforced by API dependencies, not only by frontend visibility.
 
@@ -193,3 +193,7 @@ ChatGPT was used as an implementation assistant to help structure the repository
 4. Advance status to Investigating, then Resolved; show MTTR.
 5. Show services and deployment history; explain the RBAC difference using Viewer credentials.
 6. Show `/docs`, `/health`, `/ready`, `/metrics`, Compose, CI workflow, Helm and Terraform plan-only boundary.
+
+## License
+
+OpsPilot is distributed under the MIT License. See [LICENSE](LICENSE).

@@ -11,6 +11,7 @@ COPY --from=builder /wheels /wheels
 COPY requirements.txt .
 RUN pip install --no-cache-dir --no-index --find-links=/wheels -r requirements.txt && rm -rf /wheels
 COPY app ./app
+COPY tests ./tests
 COPY alembic ./alembic
 COPY alembic.ini ./alembic.ini
 USER 10001:10001
