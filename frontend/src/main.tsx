@@ -35,7 +35,12 @@ async function api<T>(path: string, token?: string, init: RequestInit = {}): Pro
     },
   });
   const payload = await response.json().catch(() => null) as { error?: { message?: string }; detail?: string } | null;
-  if (!response.ok) throw new ApiError(payload?.error?.message ?? payload?.detail ?? `Request failed (${response.status})`, response.status);
+  if (!response.ok) {
+    if (response.status === 401 && token) {
+      window.dispatchEvent(new Event('opspilot:unauthorized'));
+    }
+    throw new ApiError(payload?.error?.message ?? payload?.detail ?? `Request failed (${response.status})`, response.status);
+  }
   return payload as T;
 }
 
@@ -51,6 +56,15 @@ function useWorkspace(): WorkspaceContext { return useOutletContext<WorkspaceCon
 
 function App() {
   const [token, setTokenState] = useState<string | null>(() => localStorage.getItem('token'));
+  useEffect(() => {
+    const expireSession = () => {
+      localStorage.removeItem('token');
+      setTokenState(null);
+      queryClient.clear();
+    };
+    window.addEventListener('opspilot:unauthorized', expireSession);
+    return () => window.removeEventListener('opspilot:unauthorized', expireSession);
+  }, []);
   const setToken = (value: string | null) => {
     if (value) localStorage.setItem('token', value);
     else localStorage.removeItem('token');
@@ -95,11 +109,10 @@ function LoginPage() {
     <h1>Good operations start with clear context.</h1>
     <p className="muted">Sign in to manage incidents, deployments and service health.</p>
     <form onSubmit={submit}>
-      <label>Email<input name="email" type="email" defaultValue="admin@opspilot.dev" required autoComplete="username" /></label>
-      <label>Password<input name="password" type="password" defaultValue="AdminDemo!2026" required autoComplete="current-password" /></label>
+      <label>Email<input name="email" type="email" required autoComplete="username" /></label>
+      <label>Password<input name="password" type="password" required autoComplete="current-password" /></label>
       <button className="primary" disabled={login.isPending}>{login.isPending ? 'Signing in…' : 'Sign in'}</button>
     </form>
-    <small>Local demo: admin@opspilot.dev / AdminDemo!2026</small>
     {error && <ErrorNotice message={error} />}
   </section></main>;
 }
@@ -197,6 +210,7 @@ function DashboardPage() {
   const refresh = () => dashboard.refetch();
   return <>
     <PageHeader title="Operations overview" eyebrow="OVERVIEW" onRefresh={refresh} refreshing={dashboard.isFetching} />
+    {dashboard.isPending && <section className="panel state-message" role="status"><Activity size={18} />Loading dashboard…</section>}
     {dashboard.error && <ErrorNotice message={dashboard.error.message} />}
     {dashboard.data && <>
       <div className="cards">
@@ -346,6 +360,7 @@ function DeploymentsPage() {
   }
   return <>
     <PageHeader title="Deployment history" eyebrow="DEPLOYMENTS" onRefresh={() => void deployments.refetch()} refreshing={deployments.isFetching} />
+    {services.error && <ErrorNotice message={services.error.message} />}
     {create.error && <ErrorNotice message={create.error.message} />}
     {user.role !== 'viewer' && <section className="panel"><h3><Plus size={17} />Record deployment</h3>{services.data?.items.length === 0 ? <p className="muted">Register a service before recording a deployment.</p> : <form className="formgrid" onSubmit={submit}><select name="service_id" required>{services.data?.items.map((service) => <option key={service.id} value={service.id}>{service.name}</option>)}</select><input name="version" placeholder="Version or commit SHA" required /><select name="environment"><option value="dev">dev</option><option value="staging">staging</option><option value="prod">prod</option></select><select name="status"><option value="succeeded">succeeded</option><option value="pending">pending</option><option value="failed">failed</option><option value="rolled_back">rolled back</option></select><button className="primary" disabled={create.isPending}>{create.isPending ? 'Saving…' : 'Record deployment'}</button></form>}</section>}
     <section className="panel"><div className="rowhead"><h3>Recent deployments</h3><select aria-label="Filter deployments by service" value={serviceId} onChange={(event) => setServiceId(event.target.value)}><option value="">All services</option>{services.data?.items.map((service) => <option key={service.id} value={service.id}>{service.name}</option>)}</select></div>
