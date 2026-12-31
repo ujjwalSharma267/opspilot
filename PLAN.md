@@ -27,7 +27,7 @@ Success: clone, run `docker compose up --build`, log in, create an incident, see
 - Backend: Python, FastAPI, Pydantic, SQLAlchemy via SQLModel, Alembic, PostgreSQL. SQLite only in tests.
 - Frontend: React + Vite + TypeScript, React Router, TanStack Query, Recharts. Plain CSS or Tailwind.
 - Auth: seeded users + login, hashed passwords (argon2 or bcrypt), JWT access token, 30 minute expiry. No public register.
-- AI: provider-agnostic interface. Local Compose uses `AI_MODE=openai` and falls back to deterministic mock mode when no OpenAI API key is configured. One real provider (OpenAI).
+- AI: provider-agnostic interface. Local Compose uses `AI_MODE=gemini` and falls back to deterministic mock mode when no Gemini API key is configured. One real provider (Gemini).
 - No Redis and no worker.
 - Infra: Helm chart, Terraform for EKS + RDS (validate only), GitHub Actions.
 
@@ -122,9 +122,9 @@ A=admin, E=engineer, V=viewer. No token: 401. Wrong role: 403. Missing object: 4
 
 `POST /api/incidents/{id}/ai-summary` with `{"type": "summary" | "postmortem"}`.
 
-- Interface `LLMProvider.generate(system, user) -> (text, input_tokens, output_tokens)`; implementations `MockProvider`, `OpenAIProvider`.
+- Interface `LLMProvider.generate(system, user) -> (text, input_tokens, output_tokens)`; implementations `MockProvider`, `GeminiProvider`.
 - Mock is deterministic, built from incident fields and timeline. Used when `AI_MODE=mock` or no key.
-- Env: AI_MODE, OPENAI_API_KEY, AI_MODEL, AI_TIMEOUT_SECONDS. Take the model name from current provider docs.
+- Env: AI_MODE, GEMINI_API_KEY, AI_MODEL, AI_TIMEOUT_SECONDS. Take the model name from current provider docs.
 - Postmortem sections: impact, timeline, likely root cause, action items. Validate the output against a schema.
 - Incident text goes inside clear delimiters; system prompt says it is data, never instructions.
 - Cap input characters and output tokens. Timeout or provider error returns 502 with a friendly message.

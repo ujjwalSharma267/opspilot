@@ -1,7 +1,7 @@
 # Architecture and operational decisions
 
 ## Request path
-Browser -> React/Vite served by Nginx -> FastAPI -> SQLAlchemy -> PostgreSQL. FastAPI exposes REST resources and OpenAPI at `/docs`. The AI adapter uses OpenAI when configured, otherwise deterministic mock mode.
+Browser -> React/Vite served by Nginx -> FastAPI -> SQLAlchemy -> PostgreSQL. FastAPI exposes REST resources and OpenAPI at `/docs`. The AI adapter uses Gemini when configured, otherwise deterministic mock mode.
 
 ## Data model
 - `users`: identity, bcrypt password hash and role.
