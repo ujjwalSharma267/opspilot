@@ -112,6 +112,8 @@ jobs:
           exit-code: "1"
           ignore-unfixed: true
           severity: CRITICAL,HIGH
+      - name: Prepare artifacts directory
+        run: mkdir -p artifacts
       - name: Generate backend SBOM (CycloneDX)
         uses: aquasecurity/trivy-action@v0.36.0
         with:
@@ -125,9 +127,7 @@ jobs:
           format: cyclonedx
           output: artifacts/frontend-sbom.cdx.json
       - name: Save scanned images
-        run: |
-          mkdir -p artifacts
-          docker save opspilot-backend:ci opspilot-frontend:ci -o artifacts/opspilot-images.tar
+        run: docker save opspilot-backend:ci opspilot-frontend:ci -o artifacts/opspilot-images.tar
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: opspilot-container-images
