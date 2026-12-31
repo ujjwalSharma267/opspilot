@@ -112,6 +112,18 @@ jobs:
           exit-code: "1"
           ignore-unfixed: true
           severity: CRITICAL,HIGH
+      - name: Generate backend SBOM (CycloneDX)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: opspilot-backend:ci
+          format: cyclonedx
+          output: artifacts/backend-sbom.cdx.json
+      - name: Generate frontend SBOM (CycloneDX)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: opspilot-frontend:ci
+          format: cyclonedx
+          output: artifacts/frontend-sbom.cdx.json
       - name: Save scanned images
         run: |
           mkdir -p artifacts
@@ -121,3 +133,8 @@ jobs:
           name: opspilot-container-images
           path: artifacts/opspilot-images.tar
           retention-days: 7
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: opspilot-sboms
+          path: artifacts/*-sbom.cdx.json
+          retention-days: 14

@@ -20,11 +20,15 @@ os.environ["SEED_DEMO_DATA"] = "true"
 @pytest.fixture(autouse=True)
 def reset_rate_limit_buckets():
     from app.database import Base, engine
-    from app.main import RATE_BUCKETS, startup
+    from app.main import AI_JOBS, DASHBOARD_CACHE, RATE_BUCKETS, startup
 
     RATE_BUCKETS.clear()
+    DASHBOARD_CACHE.clear()
+    AI_JOBS.clear()
     Base.metadata.drop_all(bind=engine)
     Base.metadata.create_all(bind=engine)
     startup()
     yield
     RATE_BUCKETS.clear()
+    DASHBOARD_CACHE.clear()
+    AI_JOBS.clear()

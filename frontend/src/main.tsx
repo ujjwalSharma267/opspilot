@@ -2,7 +2,7 @@ import { createContext, FormEvent, ReactNode, useContext, useEffect, useState } 
 import { createRoot } from 'react-dom/client';
 import { BrowserRouter, Link, Navigate, NavLink, Outlet, Route, Routes, useNavigate, useOutletContext, useParams } from 'react-router-dom';
 import { QueryClient, QueryClientProvider, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Activity, AlertTriangle, Boxes, ChevronLeft, ChevronRight, CloudUpload, LayoutDashboard, LogOut, Pencil, Plus, RefreshCw, ShieldCheck, Sparkles, Users, X } from 'lucide-react';
+import { Activity, AlertTriangle, Boxes, ChevronLeft, ChevronRight, CloudUpload, History, LayoutDashboard, LogOut, Pencil, Plus, RefreshCw, ShieldCheck, Sparkles, Users, X } from 'lucide-react';
 import { Bar, BarChart, Cell, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import './style.css';
 
@@ -18,6 +18,7 @@ type Incident = { id: string; title: string; description: string; severity: 'SEV
 type Deployment = { id: string; service_id: string; service: string; version: string; environment: string; status: 'pending' | 'succeeded' | 'failed' | 'rolled_back'; deployed_by_id: string | null; deployed_by: string; deployed_at: string };
 type Dashboard = { open_incidents_by_severity: Record<string, number>; services_by_health: Record<string, number>; deployments_last_7_days: number; average_mttr_minutes: number | null; recent_incidents: Incident[] };
 type Page<T> = { items: T[]; total: number; page: number; size: number };
+type AuditEntry = { id: string; actor_email: string | null; action: string; resource_type: string; resource_id: string | null; details: Record<string, unknown>; request_id: string | null; created_at: string };
 type Draft = { type: 'summary' | 'postmortem'; mode: string; summary?: string; postmortem?: { impact: string; timeline: string[]; likely_root_cause: string; action_items: string[] }; estimated_cost_usd?: number };
 
 class ApiError extends Error {
@@ -25,7 +26,32 @@ class ApiError extends Error {
   constructor(message: string, status: number) { super(message); this.status = status; }
 }
 
-async function api<T>(path: string, token?: string, init: RequestInit = {}): Promise<T> {
+let refreshPromise: Promise<string | null> | null = null;
+
+async function tryRefreshAccessToken(): Promise<string | null> {
+  const refreshToken = localStorage.getItem('refresh_token');
+  if (!refreshToken) return null;
+  if (!refreshPromise) {
+    refreshPromise = fetch(`${API_BASE}/api/auth/refresh`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refresh_token: refreshToken }),
+    })
+      .then(async (res) => {
+        if (!res.ok) return null;
+        const data = (await res.json()) as { access_token: string; refresh_token: string };
+        localStorage.setItem('token', data.access_token);
+        localStorage.setItem('refresh_token', data.refresh_token);
+        window.dispatchEvent(new CustomEvent('opspilot:token-refreshed', { detail: data.access_token }));
+        return data.access_token;
+      })
+      .catch(() => null)
+      .finally(() => { refreshPromise = null; });
+  }
+  return refreshPromise;
+}
+
+async function api<T>(path: string, token?: string, init: RequestInit = {}, retried = false): Promise<T> {
   const response = await fetch(`${API_BASE}${path}`, {
     ...init,
     headers: {
@@ -34,6 +60,10 @@ async function api<T>(path: string, token?: string, init: RequestInit = {}): Pro
       ...init.headers,
     },
   });
+  if (response.status === 401 && token && !retried && !path.startsWith('/api/auth/')) {
+    const renewed = await tryRefreshAccessToken();
+    if (renewed) return api<T>(path, renewed, init, true);
+  }
   const payload = await response.json().catch(() => null) as { error?: { message?: string }; detail?: string } | null;
   if (!response.ok) {
     if (response.status === 401 && token) {
@@ -59,15 +89,27 @@ function App() {
   useEffect(() => {
     const expireSession = () => {
       localStorage.removeItem('token');
+      localStorage.removeItem('refresh_token');
       setTokenState(null);
       queryClient.clear();
     };
+    const syncRefreshed = (event: Event) => {
+      const next = (event as CustomEvent<string>).detail;
+      if (next) setTokenState(next);
+    };
     window.addEventListener('opspilot:unauthorized', expireSession);
-    return () => window.removeEventListener('opspilot:unauthorized', expireSession);
+    window.addEventListener('opspilot:token-refreshed', syncRefreshed);
+    return () => {
+      window.removeEventListener('opspilot:unauthorized', expireSession);
+      window.removeEventListener('opspilot:token-refreshed', syncRefreshed);
+    };
   }, []);
   const setToken = (value: string | null) => {
     if (value) localStorage.setItem('token', value);
-    else localStorage.removeItem('token');
+    else {
+      localStorage.removeItem('token');
+      localStorage.removeItem('refresh_token');
+    }
     setTokenState(value);
   };
   return <SessionContext.Provider value={{ token, setToken }}>
@@ -82,6 +124,7 @@ function App() {
           <Route path="services" element={<ServicesPage />} />
           <Route path="deployments" element={<DeploymentsPage />} />
           <Route path="users" element={<UsersPage />} />
+          <Route path="audit" element={<AuditPage />} />
         </Route>
       </Route>
       <Route path="*" element={<Navigate to="/dashboard" replace />} />
@@ -94,8 +137,13 @@ function LoginPage() {
   const navigate = useNavigate();
   const [error, setError] = useState('');
   const login = useMutation({
-    mutationFn: (values: { email: string; password: string }) => api<{ access_token: string }>('/api/auth/login', undefined, { method: 'POST', body: JSON.stringify(values) }),
-    onSuccess: (result) => { setToken(result.access_token); setError(''); navigate('/dashboard', { replace: true }); },
+    mutationFn: (values: { email: string; password: string }) => api<{ access_token: string; refresh_token?: string }>('/api/auth/login', undefined, { method: 'POST', body: JSON.stringify(values) }),
+    onSuccess: (result) => {
+      if (result.refresh_token) localStorage.setItem('refresh_token', result.refresh_token);
+      setToken(result.access_token);
+      setError('');
+      navigate('/dashboard', { replace: true });
+    },
     onError: (reason) => setError(reason instanceof Error ? reason.message : 'Could not sign in'),
   });
   if (token) return <Navigate to="/dashboard" replace />;
@@ -137,9 +185,21 @@ function Shell() {
   const { user } = workspace;
   const { setToken } = useSession();
   const cache = useQueryClient();
-  const signOut = () => { setToken(null); cache.clear(); };
+  const signOut = () => {
+    const refreshToken = localStorage.getItem('refresh_token');
+    if (refreshToken) {
+      void fetch(`${API_BASE}/api/auth/logout`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refresh_token: refreshToken }),
+      }).catch(() => undefined);
+    }
+    setToken(null);
+    cache.clear();
+  };
   return <div className="layout">
-    <aside>
+    <a className="skip-link" href="#main-content">Skip to main content</a>
+    <aside aria-label="Primary navigation">
       <Link className="brand brand-link" to="/dashboard"><ShieldCheck /> OpsPilot</Link>
       <p className="eyebrow">WORKSPACE</p>
       <NavLink to="/dashboard" className={({ isActive }) => `nav ${isActive ? 'active' : ''}`}><LayoutDashboard size={18} />Overview</NavLink>
@@ -147,9 +207,10 @@ function Shell() {
       <NavLink to="/services" className={({ isActive }) => `nav ${isActive ? 'active' : ''}`}><Boxes size={18} />Services</NavLink>
       <NavLink to="/deployments" className={({ isActive }) => `nav ${isActive ? 'active' : ''}`}><CloudUpload size={18} />Deployments</NavLink>
       {user.role === 'admin' && <NavLink to="/users" className={({ isActive }) => `nav ${isActive ? 'active' : ''}`}><Users size={18} />Users</NavLink>}
+      {user.role === 'admin' && <NavLink to="/audit" className={({ isActive }) => `nav ${isActive ? 'active' : ''}`}><History size={18} />Audit Log</NavLink>}
       <div className="sidebottom"><span>{user.name}<small>{user.role}</small></span><button aria-label="Sign out" className="iconbtn" onClick={signOut}><LogOut size={18} /></button></div>
     </aside>
-    <main className="content"><Outlet context={workspace} /></main>
+    <main id="main-content" className="content" tabIndex={-1}><Outlet context={workspace} /></main>
   </div>;
 }
 
@@ -194,6 +255,13 @@ function useAI() {
   return useMutation({ mutationFn: ({ id, type }: { id: string; type: Draft['type'] }) => api<Draft>(`/api/incidents/${id}/ai-summary`, token, { method: 'POST', body: JSON.stringify({ type }) }) });
 }
 function DraftDialog({ draft, close }: { draft: Draft; close: () => void }) {
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') close();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [close]);
   return <div className="modalback" onClick={close}><section className="modal" role="dialog" aria-modal="true" aria-labelledby="draft-heading" onClick={(event) => event.stopPropagation()}>
     <div className="rowhead"><h2 id="draft-heading"><Sparkles /> AI draft: needs human review</h2><button className="iconbtn" aria-label="Close draft" onClick={close}><X /></button></div>
     <span className="pill healthy">{draft.mode} · HUMAN REVIEW REQUIRED</span>
@@ -423,6 +491,32 @@ function UsersPage() {
       return <tr key={account.id}><td><b>{account.name}</b>{isSelf && <small>Current session</small>}</td><td>{account.email}</td><td><select aria-label={`Role for ${account.email}`} disabled={isSelf || update.isPending} value={account.role} onChange={(event) => update.mutate({ id: account.id, patch: { role: event.target.value as Role } })}>{['admin', 'engineer', 'viewer'].map((role) => <option key={role}>{role}</option>)}</select></td><td><span className={`pill ${active ? 'healthy' : 'down'}`}>{active ? 'active' : 'inactive'}</span></td><td><button className="tiny" disabled={isSelf || update.isPending} onClick={() => update.mutate({ id: account.id, patch: { is_active: !active } })}>{active ? 'Deactivate' : 'Activate'}</button></td></tr>;
     })}</tbody></table></div>}</QueryState></section>
     <section className="panel"><h3><Plus size={17} />Create user</h3><form className="formgrid" onSubmit={submit}><input name="name" placeholder="Full name" minLength={2} required /><input name="email" type="email" placeholder="Email address" required /><input name="password" type="password" placeholder="Password (12+ chars)" minLength={12} maxLength={72} required /><select name="role" defaultValue="engineer">{['admin', 'engineer', 'viewer'].map((role) => <option key={role}>{role}</option>)}</select><button className="primary" disabled={create.isPending}>{create.isPending ? 'Creating…' : 'Create user'}</button></form></section>
+  </>;
+}
+
+function AuditPage() {
+  const { token, user } = useWorkspace();
+  const isAdmin = user.role === 'admin';
+  const [page, setPage] = useState(1);
+  const logs = useQuery({
+    queryKey: ['audit-logs', token, page],
+    queryFn: () => api<Page<AuditEntry>>(`/api/audit-logs?page=${page}&size=25`, token),
+    enabled: isAdmin,
+  });
+  const lastPage = Math.max(1, Math.ceil((logs.data?.total ?? 0) / (logs.data?.size ?? 25)));
+  if (!isAdmin) return <><PageHeader title="Audit log" eyebrow="ADMIN" /><ErrorNotice message="Administrator access is required to view audit logs." /></>;
+  return <>
+    <PageHeader title="Audit log" eyebrow="ADMIN" onRefresh={() => void logs.refetch()} refreshing={logs.isFetching} />
+    <section className="panel"><h3>Security &amp; mutation events</h3><QueryState loading={logs.isPending} error={logs.error} empty={logs.data?.items.length === 0}>{logs.data && <>
+      <div className="tablewrap"><table><thead><tr><th scope="col">Time</th><th scope="col">Action</th><th scope="col">Actor</th><th scope="col">Resource</th><th scope="col">Request ID</th></tr></thead><tbody>{logs.data.items.map((entry) => <tr key={entry.id}>
+        <td>{new Date(entry.created_at).toLocaleString()}</td>
+        <td><code>{entry.action}</code></td>
+        <td>{entry.actor_email ?? 'system'}</td>
+        <td>{entry.resource_type}{entry.resource_id ? ` · ${entry.resource_id.slice(0, 8)}` : ''}</td>
+        <td><code>{entry.request_id ? entry.request_id.slice(0, 8) : '—'}</code></td>
+      </tr>)}</tbody></table></div>
+      {logs.data.total > 0 && <Pagination page={page} lastPage={lastPage} total={logs.data.total} setPage={setPage} />}
+    </>}</QueryState></section>
   </>;
 }
 

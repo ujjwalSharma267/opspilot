@@ -4,7 +4,7 @@ from ipaddress import ip_address
 from uuid import UUID
 from collections import OrderedDict, deque
 from datetime import datetime, timezone, timedelta
-from fastapi import FastAPI, Depends, HTTPException, Request
+from fastapi import BackgroundTasks, FastAPI, Depends, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
@@ -13,13 +13,24 @@ from pydantic import BaseModel, EmailStr, Field, ConfigDict, field_validator
 from sqlalchemy.orm import Session
 from sqlalchemy import select, func
 from .database import get_db
-from .models import User, Service, Incident, IncidentEvent, Deployment
+from .models import (
+    AuditLog,
+    Deployment,
+    Incident,
+    IncidentEvent,
+    RefreshToken,
+    Service,
+    User,
+)
 from .security import (
-    hash_password,
-    verify_password,
+    REFRESH_TOKEN_EXPIRE_DAYS,
     create_token,
     current_user,
+    generate_refresh_token,
+    hash_password,
+    hash_refresh_token,
     require_roles,
+    verify_password,
 )
 from .ai.service import AIProviderError, AIRequest, generate_incident_draft
 
@@ -37,7 +48,73 @@ logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(message)s")
 logger = logging.getLogger("opspilot")
 RATE_BUCKETS = OrderedDict()
 MAX_RATE_BUCKETS = 10_000
-RATE_LIMITS = {"/api/auth/login": (10, 60), "/ai-summary": (20, 60)}
+RATE_LIMITS = {
+    "/api/auth/login": (10, 60),
+    "/api/auth/refresh": (30, 60),
+    "/ai-summary": (20, 60),
+    "/ai-summary/jobs": (20, 60),
+}
+DASHBOARD_CACHE: dict[str, tuple[float, dict]] = {}
+DASHBOARD_CACHE_TTL_SECONDS = float(os.getenv("DASHBOARD_CACHE_TTL_SECONDS", "10"))
+AI_JOBS: OrderedDict[str, dict] = OrderedDict()
+MAX_AI_JOBS = 200
+
+
+def invalidate_dashboard_cache() -> None:
+    DASHBOARD_CACHE.clear()
+
+
+def record_audit(
+    db: Session,
+    request: Request | None,
+    actor: User | None,
+    action: str,
+    resource_type: str,
+    resource_id: str | UUID | None = None,
+    details: dict | None = None,
+) -> None:
+    db.add(
+        AuditLog(
+            actor_id=actor.id if actor else None,
+            actor_email=actor.email if actor else None,
+            action=action,
+            resource_type=resource_type,
+            resource_id=str(resource_id) if resource_id is not None else None,
+            details_json=json.dumps(details or {}, separators=(",", ":")),
+            request_id=getattr(request.state, "request_id", None) if request else None,
+        )
+    )
+
+
+def _issue_refresh_token(
+    db: Session, user: User, family_id: UUID | None = None
+) -> tuple[str, RefreshToken]:
+    raw_token, token_hash = generate_refresh_token()
+    row = RefreshToken(
+        user_id=user.id,
+        family_id=family_id or uuid.uuid4(),
+        token_hash=token_hash,
+        expires_at=datetime.now(timezone.utc)
+        + timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS),
+    )
+    db.add(row)
+    db.flush()
+    return raw_token, row
+
+
+def _revoke_token_family(db: Session, family_id: UUID) -> None:
+    now = datetime.now(timezone.utc)
+    tokens = db.scalars(
+        select(RefreshToken).where(
+            RefreshToken.family_id == family_id, RefreshToken.revoked_at.is_(None)
+        )
+    ).all()
+    for item in tokens:
+        item.revoked_at = now
+
+
+def _as_utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
 
 
 def request_client_key(request: Request) -> str:
@@ -123,11 +200,14 @@ async def request_context(request: Request, call_next):
         while bucket and now - bucket[0] > window:
             bucket.popleft()
         if len(bucket) >= limit:
-            route_path = (
-                "/api/auth/login"
-                if bucket_name == "/api/auth/login"
-                else "/api/incidents/{incident_id}/ai-summary"
-            )
+            if bucket_name == "/api/auth/login":
+                route_path = "/api/auth/login"
+            elif bucket_name == "/api/auth/refresh":
+                route_path = "/api/auth/refresh"
+            elif bucket_name == "/ai-summary/jobs":
+                route_path = "/api/incidents/{incident_id}/ai-summary/jobs"
+            else:
+                route_path = "/api/incidents/{incident_id}/ai-summary"
             REQUESTS.labels(request.method, route_path, "429").inc()
             LATENCY.labels(request.method, route_path).observe(
                 time.perf_counter() - started
@@ -335,6 +415,10 @@ class LoginIn(BaseModel):
         return value
 
 
+class RefreshTokenIn(BaseModel):
+    refresh_token: str = Field(min_length=20, max_length=256)
+
+
 class ServiceIn(BaseModel):
     name: str = Field(min_length=2, max_length=120)
     owner: str = Field(min_length=2, max_length=120)
@@ -417,7 +501,7 @@ def metrics():
 
 
 @app.post("/api/auth/login")
-def login(data: LoginIn, db: Session = Depends(get_db)):
+def login(data: LoginIn, request: Request, db: Session = Depends(get_db)):
     user = db.scalar(select(User).where(User.email == data.email))
     if (
         not user
@@ -425,11 +509,83 @@ def login(data: LoginIn, db: Session = Depends(get_db)):
         or not verify_password(data.password, user.password_hash)
     ):
         raise HTTPException(401, "Invalid email or password")
+    refresh_raw, _ = _issue_refresh_token(db, user)
+    record_audit(
+        db,
+        request,
+        user,
+        "auth.login",
+        "user",
+        user.id,
+        {"role": user.role},
+    )
+    db.commit()
     return {
         "access_token": create_token(user),
+        "refresh_token": refresh_raw,
         "token_type": "bearer",
         "user": UserOut.model_validate(user).model_dump(),
     }
+
+
+@app.post("/api/auth/refresh")
+def refresh_session(
+    data: RefreshTokenIn, request: Request, db: Session = Depends(get_db)
+):
+    token_hash = hash_refresh_token(data.refresh_token)
+    stored = db.scalar(
+        select(RefreshToken).where(RefreshToken.token_hash == token_hash)
+    )
+    if not stored:
+        raise HTTPException(401, "Invalid or expired refresh token")
+    now = datetime.now(timezone.utc)
+    if stored.revoked_at is not None:
+        # Refresh-token reuse detected: revoke the entire session family.
+        _revoke_token_family(db, stored.family_id)
+        user = db.get(User, stored.user_id)
+        record_audit(
+            db,
+            request,
+            user,
+            "auth.refresh_reuse_detected",
+            "refresh_token",
+            stored.family_id,
+        )
+        db.commit()
+        raise HTTPException(401, "Refresh token revoked; please sign in again")
+    if _as_utc(stored.expires_at) <= now:
+        stored.revoked_at = now
+        db.commit()
+        raise HTTPException(401, "Invalid or expired refresh token")
+    user = db.get(User, stored.user_id)
+    if not user or not user.is_active:
+        _revoke_token_family(db, stored.family_id)
+        db.commit()
+        raise HTTPException(401, "Invalid or expired refresh token")
+    new_raw, new_row = _issue_refresh_token(db, user, family_id=stored.family_id)
+    stored.revoked_at = now
+    stored.replaced_by_id = new_row.id
+    db.commit()
+    return {
+        "access_token": create_token(user),
+        "refresh_token": new_raw,
+        "token_type": "bearer",
+        "user": UserOut.model_validate(user).model_dump(),
+    }
+
+
+@app.post("/api/auth/logout")
+def logout(data: RefreshTokenIn, request: Request, db: Session = Depends(get_db)):
+    token_hash = hash_refresh_token(data.refresh_token)
+    stored = db.scalar(
+        select(RefreshToken).where(RefreshToken.token_hash == token_hash)
+    )
+    if stored:
+        _revoke_token_family(db, stored.family_id)
+        user = db.get(User, stored.user_id)
+        record_audit(db, request, user, "auth.logout", "user", stored.user_id)
+        db.commit()
+    return {"logged_out": True}
 
 
 @app.get("/api/auth/me", response_model=UserOut)
@@ -485,6 +641,7 @@ def get_service(
 @app.post("/api/services")
 def create_service(
     data: ServiceIn,
+    request: Request,
     db: Session = Depends(get_db),
     user: User = Depends(require_roles("admin")),
 ):
@@ -510,8 +667,19 @@ def create_service(
         health_status=health,
     )
     db.add(obj)
+    db.flush()
+    record_audit(
+        db,
+        request,
+        user,
+        "service.create",
+        "service",
+        obj.id,
+        {"name": obj.name, "environment": obj.environment},
+    )
     db.commit()
     db.refresh(obj)
+    invalidate_dashboard_cache()
     return service_dict(obj)
 
 
@@ -519,6 +687,7 @@ def create_service(
 def update_service(
     service_id: UUID,
     data: ServiceIn,
+    request: Request,
     db: Session = Depends(get_db),
     user: User = Depends(require_roles("admin")),
 ):
@@ -546,8 +715,18 @@ def update_service(
     obj.environment = environment
     obj.repo_url = data.repo_url
     obj.health_status = health
+    record_audit(
+        db,
+        request,
+        user,
+        "service.update",
+        "service",
+        obj.id,
+        {"health": obj.health_status, "environment": obj.environment},
+    )
     db.commit()
     db.refresh(obj)
+    invalidate_dashboard_cache()
     return service_dict(obj)
 
 
@@ -555,6 +734,7 @@ def update_service(
 def patch_service(
     service_id: UUID,
     data: ServicePatchIn,
+    request: Request,
     db: Session = Depends(get_db),
     user: User = Depends(require_roles("admin")),
 ):
@@ -592,14 +772,25 @@ def patch_service(
     if "repo_url" in changes:
         obj.repo_url = changes["repo_url"]
     obj.health_status = health
+    record_audit(
+        db,
+        request,
+        user,
+        "service.update",
+        "service",
+        obj.id,
+        {"fields": sorted(changes.keys())},
+    )
     db.commit()
     db.refresh(obj)
+    invalidate_dashboard_cache()
     return service_dict(obj)
 
 
 @app.delete("/api/services/{service_id}")
 def delete_service(
     service_id: UUID,
+    request: Request,
     db: Session = Depends(get_db),
     user: User = Depends(require_roles("admin")),
 ):
@@ -612,8 +803,12 @@ def delete_service(
         raise HTTPException(
             409, "Service has incident or deployment history and cannot be deleted"
         )
+    record_audit(
+        db, request, user, "service.delete", "service", obj.id, {"name": obj.name}
+    )
     db.delete(obj)
     db.commit()
+    invalidate_dashboard_cache()
     return {"deleted": True}
 
 
@@ -712,6 +907,7 @@ def incident_dict(x):
 @app.post("/api/incidents")
 def create_incident(
     data: IncidentIn,
+    request: Request,
     db: Session = Depends(get_db),
     user: User = Depends(require_roles("admin", "engineer")),
 ):
@@ -725,8 +921,19 @@ def create_incident(
     incident_values["assignee_label"] = data.assignee
     x = Incident(**incident_values, created_by=user.id)
     db.add(x)
+    db.flush()
+    record_audit(
+        db,
+        request,
+        user,
+        "incident.create",
+        "incident",
+        x.id,
+        {"severity": x.severity, "service_id": str(x.service_id)},
+    )
     db.commit()
     db.refresh(x)
+    invalidate_dashboard_cache()
     return incident_dict(x)
 
 
@@ -773,22 +980,76 @@ def transition_incident(
 def update_incident(
     incident_id: UUID,
     data: StatusIn,
+    request: Request,
     db: Session = Depends(get_db),
     user: User = Depends(require_roles("admin", "engineer")),
 ):
     x = db.get(Incident, incident_id)
     if not x:
         raise HTTPException(404, "Incident not found")
+    old_status = x.status
     transition_incident(x, data.status, data.message, db, user)
+    record_audit(
+        db,
+        request,
+        user,
+        "incident.status_change",
+        "incident",
+        x.id,
+        {"from": old_status, "to": data.status},
+    )
     db.commit()
     db.refresh(x)
+    invalidate_dashboard_cache()
     return incident_dict(x)
+
+
+def _incident_ai_payload(incident: Incident) -> dict:
+    return {
+        "title": incident.title,
+        "description": incident.description,
+        "severity": incident.severity,
+        "status": incident.status,
+        "service": incident.service.name,
+        "timeline": [
+            {
+                "kind": event.kind,
+                "body": event.body,
+                "created_at": event.created_at.isoformat(),
+            }
+            for event in incident.events
+        ],
+    }
+
+
+async def _run_ai_job(job_id: str, payload: dict, draft_type: str) -> None:
+    try:
+        result = await generate_incident_draft(payload, draft_type)
+        if job_id in AI_JOBS:
+            AI_JOBS[job_id].update(
+                {
+                    "status": "completed",
+                    "result": result,
+                    "completed_at": datetime.now(timezone.utc).isoformat(),
+                }
+            )
+    except AIProviderError as exc:
+        logger.warning("Async AI draft failed job_id=%s reason=%s", job_id, str(exc))
+        if job_id in AI_JOBS:
+            AI_JOBS[job_id].update(
+                {
+                    "status": "failed",
+                    "error": str(exc),
+                    "completed_at": datetime.now(timezone.utc).isoformat(),
+                }
+            )
 
 
 @app.post("/api/incidents/{incident_id}/ai-summary")
 async def ai_summary(
     incident_id: UUID,
     data: AIRequest,
+    request: Request,
     db: Session = Depends(get_db),
     user: User = Depends(require_roles("admin", "engineer")),
 ):
@@ -796,27 +1057,73 @@ async def ai_summary(
     if not x:
         raise HTTPException(404, "Incident not found")
     try:
-        return await generate_incident_draft(
-            {
-                "title": x.title,
-                "description": x.description,
-                "severity": x.severity,
-                "status": x.status,
-                "service": x.service.name,
-                "timeline": [
-                    {
-                        "kind": event.kind,
-                        "body": event.body,
-                        "created_at": event.created_at.isoformat(),
-                    }
-                    for event in x.events
-                ],
-            },
-            data.type,
-        )
+        result = await generate_incident_draft(_incident_ai_payload(x), data.type)
     except AIProviderError as exc:
         logger.warning("AI draft failed reason=%s", str(exc))
         raise HTTPException(502, str(exc)) from exc
+    record_audit(
+        db,
+        request,
+        user,
+        "incident.ai_summary",
+        "incident",
+        x.id,
+        {
+            "type": data.type,
+            "mode": result.get("mode"),
+            "model": result.get("model"),
+        },
+    )
+    db.commit()
+    return result
+
+
+@app.post("/api/incidents/{incident_id}/ai-summary/jobs", status_code=202)
+def enqueue_ai_summary_job(
+    incident_id: UUID,
+    data: AIRequest,
+    background_tasks: BackgroundTasks,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("admin", "engineer")),
+):
+    x = db.get(Incident, incident_id)
+    if not x:
+        raise HTTPException(404, "Incident not found")
+    job_id = str(uuid.uuid4())
+    AI_JOBS[job_id] = {
+        "job_id": job_id,
+        "incident_id": str(incident_id),
+        "type": data.type,
+        "status": "pending",
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    if len(AI_JOBS) > MAX_AI_JOBS:
+        AI_JOBS.popitem(last=False)
+    payload = _incident_ai_payload(x)
+    background_tasks.add_task(_run_ai_job, job_id, payload, data.type)
+    record_audit(
+        db,
+        request,
+        user,
+        "incident.ai_job",
+        "incident",
+        x.id,
+        {"job_id": job_id, "type": data.type},
+    )
+    db.commit()
+    return AI_JOBS[job_id]
+
+
+@app.get("/api/ai-jobs/{job_id}")
+def get_ai_job(
+    job_id: str,
+    user: User = Depends(require_roles("admin", "engineer")),
+):
+    job = AI_JOBS.get(job_id)
+    if not job:
+        raise HTTPException(404, "AI job not found")
+    return job
 
 
 @app.get("/api/deployments")
@@ -856,6 +1163,7 @@ def deployments(
 @app.post("/api/deployments")
 def create_deployment(
     data: DeploymentIn,
+    request: Request,
     db: Session = Depends(get_db),
     user: User = Depends(require_roles("admin", "engineer")),
 ):
@@ -877,8 +1185,24 @@ def create_deployment(
         deployed_by_label=user.full_name,
     )
     db.add(d)
+    db.flush()
+    record_audit(
+        db,
+        request,
+        user,
+        "deployment.create",
+        "deployment",
+        d.id,
+        {
+            "service_id": str(d.service_id),
+            "version": d.version,
+            "environment": d.environment,
+            "status": d.status,
+        },
+    )
     db.commit()
     db.refresh(d)
+    invalidate_dashboard_cache()
     return {
         "id": d.id,
         "service_id": d.service_id,
@@ -893,7 +1217,16 @@ def create_deployment(
 
 
 @app.get("/api/dashboard")
-def dashboard(db: Session = Depends(get_db), user: User = Depends(current_user)):
+def dashboard(
+    response: Response,
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+):
+    now = time.monotonic()
+    cached = DASHBOARD_CACHE.get("global")
+    if cached and now - cached[0] < DASHBOARD_CACHE_TTL_SECONDS:
+        response.headers["X-Cache"] = "hit"
+        return cached[1]
     open_counts = {
         s: db.scalar(
             select(func.count())
@@ -923,22 +1256,10 @@ def dashboard(db: Session = Depends(get_db), user: User = Depends(current_user))
     )
     mttrs = db.scalars(select(Incident).where(Incident.resolved_at.is_not(None))).all()
     values = [
-        (
-            (
-                x.resolved_at.replace(tzinfo=timezone.utc)
-                if x.resolved_at.tzinfo is None
-                else x.resolved_at
-            )
-            - (
-                x.created_at.replace(tzinfo=timezone.utc)
-                if x.created_at.tzinfo is None
-                else x.created_at
-            )
-        ).total_seconds()
-        / 60
+        (_as_utc(x.resolved_at) - _as_utc(x.created_at)).total_seconds() / 60
         for x in mttrs
     ]
-    return {
+    payload = {
         "open_incidents_by_severity": open_counts,
         "services_by_health": health,
         "deployments_last_7_days": deployments_7d,
@@ -950,6 +1271,9 @@ def dashboard(db: Session = Depends(get_db), user: User = Depends(current_user))
             ).all()
         ],
     }
+    DASHBOARD_CACHE["global"] = (now, payload)
+    response.headers["X-Cache"] = "miss"
+    return payload
 
 
 # Additional management and incident collaboration endpoints.
@@ -991,6 +1315,7 @@ class UserPatchIn(BaseModel):
 def edit_incident(
     incident_id: UUID,
     data: IncidentEditIn,
+    request: Request,
     db: Session = Depends(get_db),
     user: User = Depends(require_roles("admin", "engineer")),
 ):
@@ -1016,8 +1341,18 @@ def edit_incident(
     elif "assignee" in changes:
         changes["assignee_label"] = changes.pop("assignee")
     if next_status is not None:
+        old_status = incident.status
         transition_incident(
             incident, next_status, f"Status changed to {next_status}", db, user
+        )
+        record_audit(
+            db,
+            request,
+            user,
+            "incident.status_change",
+            "incident",
+            incident.id,
+            {"from": old_status, "to": next_status},
         )
     for field, value in changes.items():
         setattr(incident, field, value)
@@ -1030,8 +1365,18 @@ def edit_incident(
                 body="Incident details updated: " + ", ".join(sorted(changes)),
             )
         )
+        record_audit(
+            db,
+            request,
+            user,
+            "incident.edit",
+            "incident",
+            incident.id,
+            {"fields": sorted(changes.keys())},
+        )
     db.commit()
     db.refresh(incident)
+    invalidate_dashboard_cache()
     return incident_dict(incident)
 
 
@@ -1039,6 +1384,7 @@ def edit_incident(
 def comment_incident(
     incident_id: UUID,
     data: CommentIn,
+    request: Request,
     db: Session = Depends(get_db),
     user: User = Depends(require_roles("admin", "engineer")),
 ):
@@ -1052,6 +1398,16 @@ def comment_incident(
         incident_id=incident.id, author_id=user.id, kind="comment", body=body
     )
     db.add(update)
+    db.flush()
+    record_audit(
+        db,
+        request,
+        user,
+        "incident.comment",
+        "incident",
+        incident.id,
+        {"event_id": str(update.id)},
+    )
     db.commit()
     db.refresh(update)
     return {
@@ -1067,10 +1423,11 @@ def comment_incident(
 def create_incident_event(
     incident_id: UUID,
     data: CommentIn,
+    request: Request,
     db: Session = Depends(get_db),
     user: User = Depends(require_roles("admin", "engineer")),
 ):
-    return comment_incident(incident_id, data, db, user)
+    return comment_incident(incident_id, data, request, db, user)
 
 
 @app.get("/api/users")
@@ -1107,6 +1464,7 @@ def list_assignees(
 @app.post("/api/users", response_model=UserOut, status_code=201)
 def create_user(
     data: UserCreateIn,
+    request: Request,
     db: Session = Depends(get_db),
     user: User = Depends(require_roles("admin")),
 ):
@@ -1121,6 +1479,16 @@ def create_user(
         role=data.role,
     )
     db.add(created)
+    db.flush()
+    record_audit(
+        db,
+        request,
+        user,
+        "user.create",
+        "user",
+        created.id,
+        {"email": created.email, "role": created.role},
+    )
     db.commit()
     db.refresh(created)
     return created
@@ -1130,6 +1498,7 @@ def create_user(
 def update_user(
     user_id: UUID,
     data: UserPatchIn,
+    request: Request,
     db: Session = Depends(get_db),
     user: User = Depends(require_roles("admin")),
 ):
@@ -1169,6 +1538,15 @@ def update_user(
         target.full_name = changes["name"]
     target.role = role
     target.is_active = is_active
+    record_audit(
+        db,
+        request,
+        user,
+        "user.update",
+        "user",
+        target.id,
+        {"role": target.role, "is_active": target.is_active},
+    )
     db.commit()
     db.refresh(target)
     return target
@@ -1178,7 +1556,44 @@ def update_user(
 def change_user_role(
     user_id: UUID,
     role: str,
+    request: Request,
     db: Session = Depends(get_db),
     user: User = Depends(require_roles("admin")),
 ):
-    return update_user(user_id, UserPatchIn(role=role), db, user)
+    return update_user(user_id, UserPatchIn(role=role), request, db, user)
+
+
+@app.get("/api/audit-logs")
+def list_audit_logs(
+    action: str | None = None,
+    resource_type: str | None = None,
+    page: int = 1,
+    size: int = 20,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("admin")),
+):
+    page_params(page, size)
+    query = select(AuditLog)
+    if action:
+        query = query.where(AuditLog.action == action)
+    if resource_type:
+        query = query.where(AuditLog.resource_type == resource_type)
+    total = db.scalar(select(func.count()).select_from(query.subquery())) or 0
+    rows = db.scalars(
+        query.order_by(AuditLog.created_at.desc()).offset((page - 1) * size).limit(size)
+    ).all()
+    items = [
+        {
+            "id": row.id,
+            "actor_id": row.actor_id,
+            "actor_email": row.actor_email,
+            "action": row.action,
+            "resource_type": row.resource_type,
+            "resource_id": row.resource_id,
+            "details": json.loads(row.details_json or "{}"),
+            "request_id": row.request_id,
+            "created_at": row.created_at,
+        }
+        for row in rows
+    ]
+    return {"items": items, "total": total, "page": page, "size": size}

@@ -129,3 +129,43 @@ class Deployment(SQLModel, table=True):
     deployer: Optional["User"] = Relationship(
         sa_relationship_kwargs={"foreign_keys": "Deployment.deployed_by_id"}
     )
+
+
+class AuditLog(SQLModel, table=True):
+    __tablename__ = "audit_logs"
+    __table_args__ = (
+        Index("ix_audit_logs_resource", "resource_type", "resource_id"),
+        Index("ix_audit_logs_created_at", "created_at"),
+    )
+
+    id: UUID = Field(default_factory=uuid4, primary_key=True)
+    actor_id: UUID | None = Field(default=None, foreign_key="users.id")
+    actor_email: str | None = Field(default=None, max_length=255)
+    action: str = Field(max_length=60, index=True)
+    resource_type: str = Field(max_length=40, index=True)
+    resource_id: str | None = Field(default=None, max_length=100)
+    details_json: str = Field(default="{}")
+    request_id: str | None = Field(default=None, max_length=100)
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_type=DateTime(timezone=True)
+    )
+
+
+class RefreshToken(SQLModel, table=True):
+    __tablename__ = "refresh_tokens"
+    __table_args__ = (Index("ix_refresh_tokens_family_id", "family_id"),)
+
+    id: UUID = Field(default_factory=uuid4, primary_key=True)
+    user_id: UUID = Field(
+        sa_column=Column(
+            ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+        )
+    )
+    family_id: UUID
+    token_hash: str = Field(max_length=64, unique=True, index=True)
+    expires_at: datetime = Field(sa_type=DateTime(timezone=True))
+    revoked_at: datetime | None = Field(default=None, sa_type=DateTime(timezone=True))
+    replaced_by_id: UUID | None = Field(default=None)
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_type=DateTime(timezone=True)
+    )
