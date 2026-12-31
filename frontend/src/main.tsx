@@ -2,7 +2,7 @@ import { createContext, FormEvent, ReactNode, useContext, useEffect, useState } 
 import { createRoot } from 'react-dom/client';
 import { BrowserRouter, Link, Navigate, NavLink, Outlet, Route, Routes, useNavigate, useOutletContext, useParams } from 'react-router-dom';
 import { QueryClient, QueryClientProvider, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Activity, AlertTriangle, Boxes, ChevronLeft, ChevronRight, CloudUpload, LayoutDashboard, LogOut, Plus, RefreshCw, ShieldCheck, Sparkles, X } from 'lucide-react';
+import { Activity, AlertTriangle, Boxes, ChevronLeft, ChevronRight, CloudUpload, LayoutDashboard, LogOut, Pencil, Plus, RefreshCw, ShieldCheck, Sparkles, Users, X } from 'lucide-react';
 import { Bar, BarChart, Cell, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import './style.css';
 
@@ -11,7 +11,7 @@ const queryClient = new QueryClient({ defaultOptions: { queries: { staleTime: 15
 
 type Role = 'admin' | 'engineer' | 'viewer';
 type Health = 'healthy' | 'degraded' | 'down';
-type User = { id: string; email: string; name: string; role: Role };
+type User = { id: string; email: string; name: string; role: Role; is_active?: boolean };
 type Service = { id: string; name: string; owner: string; environment: 'dev' | 'staging' | 'prod'; repo_url: string | null; health: Health; health_status: Health };
 type IncidentEvent = { id: string; kind: string; body: string; old_status: string | null; new_status: string | null; author_id: string; created_at: string };
 type Incident = { id: string; title: string; description: string; severity: 'SEV1' | 'SEV2' | 'SEV3' | 'SEV4'; status: 'open' | 'investigating' | 'resolved' | 'closed'; service_id: string; service: string; assignee_id: string | null; assignee: string | null; created_at: string; resolved_at: string | null; closed_at: string | null; mttr_minutes: number | null; timeline: IncidentEvent[] };
@@ -81,6 +81,7 @@ function App() {
           <Route path="incidents/:id" element={<IncidentDetailPage />} />
           <Route path="services" element={<ServicesPage />} />
           <Route path="deployments" element={<DeploymentsPage />} />
+          <Route path="users" element={<UsersPage />} />
         </Route>
       </Route>
       <Route path="*" element={<Navigate to="/dashboard" replace />} />
@@ -145,6 +146,7 @@ function Shell() {
       <NavLink to="/incidents" className={({ isActive }) => `nav ${isActive ? 'active' : ''}`}><AlertTriangle size={18} />Incidents</NavLink>
       <NavLink to="/services" className={({ isActive }) => `nav ${isActive ? 'active' : ''}`}><Boxes size={18} />Services</NavLink>
       <NavLink to="/deployments" className={({ isActive }) => `nav ${isActive ? 'active' : ''}`}><CloudUpload size={18} />Deployments</NavLink>
+      {user.role === 'admin' && <NavLink to="/users" className={({ isActive }) => `nav ${isActive ? 'active' : ''}`}><Users size={18} />Users</NavLink>}
       <div className="sidebottom"><span>{user.name}<small>{user.role}</small></span><button aria-label="Sign out" className="iconbtn" onClick={signOut}><LogOut size={18} /></button></div>
     </aside>
     <main className="content"><Outlet context={workspace} /></main>
@@ -297,15 +299,31 @@ function IncidentDetailPage() {
   const { token, user } = useWorkspace();
   const cache = useQueryClient();
   const [draft, setDraft] = useState<Draft | null>(null);
+  const [editing, setEditing] = useState(false);
   const detail = useQuery({ queryKey: ['incident', token, id], queryFn: () => api<Incident>(`/api/incidents/${id}`, token), enabled: Boolean(id) });
+  const assignees = useQuery({ queryKey: ['assignees', token], queryFn: () => api<Array<{ id: string; name: string }>>('/api/users/assignees', token), enabled: user.role !== 'viewer' && editing });
   const ai = useAI();
   const event = useMutation({ mutationFn: (body: string) => api(`/api/incidents/${id}/events`, token, { method: 'POST', body: JSON.stringify({ body }) }), onSuccess: () => cache.invalidateQueries({ queryKey: ['incident', token, id] }) });
   const transition = useMutation({ mutationFn: (status: Incident['status']) => api<Incident>(`/api/incidents/${id}`, token, { method: 'PATCH', body: JSON.stringify({ status }) }), onSuccess: () => cache.invalidateQueries() });
+  const edit = useMutation({
+    mutationFn: (data: { title: string; description: string; severity: Incident['severity']; assignee_id: string | null }) => api<Incident>(`/api/incidents/${id}`, token, { method: 'PATCH', body: JSON.stringify(data) }),
+    onSuccess: () => { setEditing(false); void cache.invalidateQueries(); },
+  });
   function addEvent(formEvent: FormEvent<HTMLFormElement>) {
     formEvent.preventDefault();
     const form = new FormData(formEvent.currentTarget);
     event.mutate(String(form.get('body')));
     formEvent.currentTarget.reset();
+  }
+  function saveEdit(formEvent: FormEvent<HTMLFormElement>) {
+    formEvent.preventDefault();
+    const form = new FormData(formEvent.currentTarget);
+    edit.mutate({
+      title: String(form.get('title')),
+      description: String(form.get('description')),
+      severity: String(form.get('severity')) as Incident['severity'],
+      assignee_id: String(form.get('assignee_id') || '') || null,
+    });
   }
   return <>
     <PageHeader title="Incident detail" eyebrow="INCIDENTS" />
@@ -314,9 +332,16 @@ function IncidentDetailPage() {
       <section className="panel"><div className="rowhead"><h2>{detail.data.title}</h2><span className={`pill ${detail.data.severity.toLowerCase()}`}>{detail.data.severity}</span></div>
         <p>{detail.data.description}</p><div className="detail-grid"><p><b>Service</b><span>{detail.data.service}</span></p><p><b>Status</b><span>{detail.data.status}</span></p><p><b>Assignee</b><span>{detail.data.assignee ?? 'Unassigned'}</span></p><p><b>MTTR</b><span>{detail.data.mttr_minutes == null ? 'Not resolved' : `${detail.data.mttr_minutes} minutes`}</span></p><p><b>Created</b><span>{new Date(detail.data.created_at).toLocaleString()}</span></p></div>
         {user.role !== 'viewer' && nextStatus[detail.data.status] && <button className="primary" disabled={transition.isPending} onClick={() => transition.mutate(nextStatus[detail.data.status]!)}>Move to {nextStatus[detail.data.status]}</button>}
-        {user.role !== 'viewer' && <><button className="secondary ai-button" disabled={ai.isPending} onClick={() => ai.mutate({ id, type: 'summary' }, { onSuccess: setDraft })}><Sparkles size={16} />Draft summary</button><button className="secondary ai-button" disabled={ai.isPending} onClick={() => ai.mutate({ id, type: 'postmortem' }, { onSuccess: setDraft })}><Sparkles size={16} />Draft postmortem</button></>}
+        {user.role !== 'viewer' && <><button className="secondary ai-button" onClick={() => setEditing((open) => !open)}><Pencil size={16} />{editing ? 'Cancel edit' : 'Edit details'}</button><button className="secondary ai-button" disabled={ai.isPending} onClick={() => ai.mutate({ id, type: 'summary' }, { onSuccess: setDraft })}><Sparkles size={16} />Draft summary</button><button className="secondary ai-button" disabled={ai.isPending} onClick={() => ai.mutate({ id, type: 'postmortem' }, { onSuccess: setDraft })}><Sparkles size={16} />Draft postmortem</button></>}
+        {editing && user.role !== 'viewer' && <form className="formgrid" style={{ marginTop: 18 }} onSubmit={saveEdit} key={detail.data.id}>
+          <input name="title" aria-label="Incident title" defaultValue={detail.data.title} required minLength={4} maxLength={200} />
+          <select name="severity" aria-label="Incident severity" defaultValue={detail.data.severity}>{['SEV1', 'SEV2', 'SEV3', 'SEV4'].map((item) => <option key={item}>{item}</option>)}</select>
+          <select name="assignee_id" aria-label="Incident assignee" defaultValue={detail.data.assignee_id ?? ''}><option value="">Unassigned</option>{assignees.data?.map((person) => <option key={person.id} value={person.id}>{person.name}</option>)}</select>
+          <textarea name="description" aria-label="Incident description" defaultValue={detail.data.description} required minLength={5} maxLength={10000} />
+          <button className="primary" disabled={edit.isPending}>{edit.isPending ? 'Saving…' : 'Save changes'}</button>
+        </form>}
       </section>
-      {transition.error && <ErrorNotice message={transition.error.message} />}{ai.error && <ErrorNotice message={ai.error.message} />}
+      {edit.error && <ErrorNotice message={edit.error.message} />}{transition.error && <ErrorNotice message={transition.error.message} />}{ai.error && <ErrorNotice message={ai.error.message} />}
       <section className="panel"><h3>Incident timeline</h3><ul className="timeline"><li><span className="timeline-dot" /><div><b>Incident created</b><small>{new Date(detail.data.created_at).toLocaleString()}</small></div></li>{detail.data.timeline.map((item) => <li key={item.id}><span className="timeline-dot" /><div><b>{item.kind === 'status_change' ? `Status: ${item.old_status} → ${item.new_status}` : item.kind === 'edit' ? 'Incident updated' : 'Comment'}</b><p>{item.body}</p><small>{new Date(item.created_at).toLocaleString()}</small></div></li>)}</ul>
         {user.role !== 'viewer' && <form className="event-form" onSubmit={addEvent}><textarea name="body" placeholder="Add a timeline update" required maxLength={2000} /><button className="primary" disabled={event.isPending}>Add update</button>{event.error && <ErrorNotice message={event.error.message} />}</form>}
       </section>
@@ -366,6 +391,38 @@ function DeploymentsPage() {
     <section className="panel"><div className="rowhead"><h3>Recent deployments</h3><select aria-label="Filter deployments by service" value={serviceId} onChange={(event) => setServiceId(event.target.value)}><option value="">All services</option>{services.data?.items.map((service) => <option key={service.id} value={service.id}>{service.name}</option>)}</select></div>
       <QueryState loading={deployments.isPending} error={deployments.error} empty={deployments.data?.items.length === 0}>{deployments.data && <div className="tablewrap"><table><thead><tr><th>Service</th><th>Version</th><th>Environment</th><th>Status</th><th>Deployed by</th><th>Time</th></tr></thead><tbody>{deployments.data.items.map((deployment) => <tr key={deployment.id}><td>{deployment.service}</td><td><code>{deployment.version}</code></td><td>{deployment.environment}</td><td><span className={`pill ${deployment.status}`}>{deployment.status.replace('_', ' ')}</span></td><td>{deployment.deployed_by}</td><td>{new Date(deployment.deployed_at).toLocaleString()}</td></tr>)}</tbody></table></div>}</QueryState>
     </section>
+  </>;
+}
+
+function UsersPage() {
+  const { token, user } = useWorkspace();
+  const cache = useQueryClient();
+  const isAdmin = user.role === 'admin';
+  const users = useQuery({ queryKey: ['users', token], queryFn: () => api<Page<User>>('/api/users?size=100', token), enabled: isAdmin });
+  const create = useMutation({
+    mutationFn: (data: { email: string; name: string; password: string; role: Role }) => api<User>('/api/users', token, { method: 'POST', body: JSON.stringify(data) }),
+    onSuccess: () => cache.invalidateQueries({ queryKey: ['users', token] }),
+  });
+  const update = useMutation({
+    mutationFn: ({ id, patch }: { id: string; patch: Partial<Pick<User, 'role' | 'is_active'>> }) => api<User>(`/api/users/${id}`, token, { method: 'PATCH', body: JSON.stringify(patch) }),
+    onSuccess: () => cache.invalidateQueries({ queryKey: ['users', token] }),
+  });
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    create.mutate({ email: String(form.get('email')), name: String(form.get('name')), password: String(form.get('password')), role: String(form.get('role')) as Role });
+    event.currentTarget.reset();
+  }
+  if (!isAdmin) return <><PageHeader title="User management" eyebrow="ADMIN" /><ErrorNotice message="Administrator access is required to manage users." /></>;
+  return <>
+    <PageHeader title="User management" eyebrow="ADMIN" onRefresh={() => void users.refetch()} refreshing={users.isFetching} />
+    {create.error && <ErrorNotice message={create.error.message} />}{update.error && <ErrorNotice message={update.error.message} />}
+    <section className="panel"><h3>Workspace accounts</h3><QueryState loading={users.isPending} error={users.error} empty={users.data?.items.length === 0}>{users.data && <div className="tablewrap"><table><thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Status</th><th>Actions</th></tr></thead><tbody>{users.data.items.map((account) => {
+      const isSelf = account.id === user.id;
+      const active = account.is_active ?? true;
+      return <tr key={account.id}><td><b>{account.name}</b>{isSelf && <small>Current session</small>}</td><td>{account.email}</td><td><select aria-label={`Role for ${account.email}`} disabled={isSelf || update.isPending} value={account.role} onChange={(event) => update.mutate({ id: account.id, patch: { role: event.target.value as Role } })}>{['admin', 'engineer', 'viewer'].map((role) => <option key={role}>{role}</option>)}</select></td><td><span className={`pill ${active ? 'healthy' : 'down'}`}>{active ? 'active' : 'inactive'}</span></td><td><button className="tiny" disabled={isSelf || update.isPending} onClick={() => update.mutate({ id: account.id, patch: { is_active: !active } })}>{active ? 'Deactivate' : 'Activate'}</button></td></tr>;
+    })}</tbody></table></div>}</QueryState></section>
+    <section className="panel"><h3><Plus size={17} />Create user</h3><form className="formgrid" onSubmit={submit}><input name="name" placeholder="Full name" minLength={2} required /><input name="email" type="email" placeholder="Email address" required /><input name="password" type="password" placeholder="Password (12+ chars)" minLength={12} maxLength={72} required /><select name="role" defaultValue="engineer">{['admin', 'engineer', 'viewer'].map((role) => <option key={role}>{role}</option>)}</select><button className="primary" disabled={create.isPending}>{create.isPending ? 'Creating…' : 'Create user'}</button></form></section>
   </>;
 }
 

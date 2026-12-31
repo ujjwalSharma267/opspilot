@@ -75,7 +75,9 @@ def test_incident_delimiters_cannot_be_closed_by_user_text():
 
 def test_gemini_provider_returns_validated_draft_and_usage(monkeypatch):
     def handle_request(request):
-        assert request.url.path.endswith("/models/gemini-3.5-flash-lite:generateContent")
+        assert request.url.path.endswith(
+            "/models/gemini-3.5-flash-lite:generateContent"
+        )
         assert request.headers["x-goog-api-key"] == "unit-test-key"
         payload = json.loads(request.content)
         assert payload["generationConfig"] == {
@@ -144,7 +146,10 @@ def test_gemini_provider_returns_validated_draft_and_usage(monkeypatch):
 def test_gemini_postmortem_requests_postmortem_schema(monkeypatch):
     def handle_request(request):
         payload = json.loads(request.content)
-        assert payload["generationConfig"]["responseSchema"] == ai.POSTMORTEM_RESPONSE_SCHEMA
+        assert (
+            payload["generationConfig"]["responseSchema"]
+            == ai.POSTMORTEM_RESPONSE_SCHEMA
+        )
         prompt = payload["contents"][0]["parts"][0]["text"]
         assert '"likely_root_cause"' in prompt
         assert '"action_items"' in prompt
@@ -290,7 +295,4 @@ def test_provider_timeout_returns_friendly_502(monkeypatch):
             json={"type": "summary"},
         )
     assert response.status_code == 502
-    assert (
-        response.json()["error"]["message"]
-        == "AI draft timed out"
-    )
+    assert response.json()["error"]["message"] == "AI draft timed out"

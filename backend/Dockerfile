@@ -6,7 +6,7 @@ RUN pip wheel --no-cache-dir --wheel-dir=/wheels/runtime -r requirements.txt \
     && pip wheel --no-cache-dir --wheel-dir=/wheels/dev -r requirements-dev.txt
 
 FROM python:3.12.16-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS test
-ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 RUFF_CACHE_DIR=/tmp/.ruff_cache
 RUN useradd --create-home --uid 10001 appuser
 WORKDIR /app
 COPY --from=builder /wheels/dev /wheels

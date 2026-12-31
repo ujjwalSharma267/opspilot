@@ -83,7 +83,7 @@ POSTMORTEM_RESPONSE_SCHEMA = {
 
 SCHEMA_INSTRUCTIONS = {
     "summary": (
-        'Return a JSON object with exactly one required non-empty string field: '
+        "Return a JSON object with exactly one required non-empty string field: "
         '"summary" (max 1000 characters).'
     ),
     "postmortem": (
@@ -135,7 +135,9 @@ class GeminiProvider:
                 response.raise_for_status()
             data = response.json()
             candidates = data.get("candidates") or []
-            parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
+            parts = (
+                candidates[0].get("content", {}).get("parts", []) if candidates else []
+            )
             text = "".join(part.get("text", "") for part in parts)
             usage = data.get("usageMetadata") or {}
             if not text or not usage:
