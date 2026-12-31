@@ -165,7 +165,7 @@ The chart is validated but has not been installed. The backend service is Cluste
 
 ## Terraform (plan/validate only)
 
-`infrastructure/terraform` describes a VPC, public/private subnets with NAT egress, private EKS control plane and managed workers, ECR repositories, and encrypted private RDS PostgreSQL. RDS manages its master password in AWS Secrets Manager; the database security group accepts PostgreSQL only from the EKS cluster security group. The Kubernetes API endpoint is private. The configuration is validated but intentionally not applied to AWS. A real deployment requires a network path to the private cluster endpoint and an Ingress controller with TLS.
+`infrastructure/terraform` describes a VPC, public/private subnets with NAT egress, private EKS control plane and managed workers, ECR repositories, and encrypted private RDS PostgreSQL. The VPC CNI uses an EKS Pod Identity role scoped to the `aws-node` service account; the worker role does not receive the CNI policy. RDS manages its master password in AWS Secrets Manager; the database security group accepts PostgreSQL only from the EKS cluster security group. The Kubernetes API endpoint is private. The configuration is validated but intentionally not applied to AWS. A real deployment requires a network path to the private cluster endpoint and an Ingress controller with TLS.
 
 ```bash
 cd infrastructure/terraform

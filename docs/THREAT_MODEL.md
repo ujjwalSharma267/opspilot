@@ -13,6 +13,7 @@ Browser to API; API to PostgreSQL; API to external LLM provider; CI runner to co
 - Prompt injection/data exfiltration: incident text is bounded and treated as data, not instructions. **Remaining:** redact sensitive data, use provider-side retention controls, and validate a strict structured output schema.
 - Secret leakage: secrets are read from environment and `.env` is ignored. CI Gitleaks scan is included. Do not place secrets in Docker build args, images, logs or Terraform state.
 - Container compromise: images use non-root users; Helm uses read-only root filesystems, dropped Linux capabilities and seccomp RuntimeDefault. Base image references are digest pinned. **Remaining:** admission policy and regular image rebuild/scan cadence.
+- Cloud workload identity: VPC CNI permissions are assigned with EKS Pod Identity to the `aws-node` service account and scoped to the cluster. Worker nodes retain only node, image-pull and Pod Identity agent permissions. **Remaining:** review each add-on and workload role before expanding the cluster.
 - Database exposure: Terraform defines private subnets and a DB security group allowing PostgreSQL only from the EKS cluster security group. **Remaining:** private operator connectivity, TLS, KMS key policy review, backups and restore drills.
 
 ## Operational response

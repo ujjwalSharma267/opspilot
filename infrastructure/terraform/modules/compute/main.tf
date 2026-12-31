@@ -1,4 +1,5 @@
 data "aws_partition" "current" {}
+data "aws_caller_identity" "current" {}
 
 resource "aws_iam_role" "cluster" {
   name = "${var.project}-eks-cluster"
@@ -36,12 +37,47 @@ resource "aws_eks_cluster" "main" {
   tags       = { Name = "${var.project}-cluster" }
 }
 
+resource "aws_eks_addon" "pod_identity_agent" {
+  cluster_name                = aws_eks_cluster.main.name
+  addon_name                  = "eks-pod-identity-agent"
+  resolve_conflicts_on_create = "OVERWRITE"
+  resolve_conflicts_on_update = "PRESERVE"
+}
+
+resource "aws_iam_role" "cni" {
+  name = "${var.project}-eks-vpc-cni"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Service = "pods.eks.amazonaws.com" }
+      Action    = ["sts:AssumeRole", "sts:TagSession"]
+      Condition = {
+        ArnEquals    = { "aws:SourceArn" = aws_eks_cluster.main.arn }
+        StringEquals = { "aws:SourceAccount" = data.aws_caller_identity.current.account_id }
+      }
+    }]
+  })
+}
+
+resource "aws_iam_role_policy_attachment" "cni" {
+  role       = aws_iam_role.cni.name
+  policy_arn = "arn:${data.aws_partition.current.partition}:iam::aws:policy/AmazonEKS_CNI_Policy"
+}
+
 resource "aws_eks_addon" "vpc_cni" {
   cluster_name                = aws_eks_cluster.main.name
   addon_name                  = "vpc-cni"
   resolve_conflicts_on_create = "OVERWRITE"
   resolve_conflicts_on_update = "PRESERVE"
   configuration_values        = jsonencode({ enableNetworkPolicy = "true" })
+
+  pod_identity_association {
+    service_account = "aws-node"
+    role_arn        = aws_iam_role.cni.arn
+  }
+
+  depends_on = [aws_eks_addon.pod_identity_agent, aws_iam_role_policy_attachment.cni]
 }
 
 resource "aws_iam_role" "node" {
@@ -60,9 +96,17 @@ resource "aws_iam_role_policy_attachment" "node_worker" {
   role       = aws_iam_role.node.name
   policy_arn = "arn:${data.aws_partition.current.partition}:iam::aws:policy/AmazonEKSWorkerNodePolicy"
 }
-resource "aws_iam_role_policy_attachment" "node_cni" {
-  role       = aws_iam_role.node.name
-  policy_arn = "arn:${data.aws_partition.current.partition}:iam::aws:policy/AmazonEKS_CNI_Policy"
+resource "aws_iam_role_policy" "node_pod_identity" {
+  name = "${var.project}-pod-identity-agent"
+  role = aws_iam_role.node.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = "eks-auth:AssumeRoleForPodIdentity"
+      Resource = "*"
+    }]
+  })
 }
 resource "aws_iam_role_policy" "node_ecr_pull" {
   name = "${var.project}-ecr-pull"
@@ -105,8 +149,9 @@ resource "aws_eks_node_group" "main" {
   update_config { max_unavailable = 1 }
   depends_on = [
     aws_iam_role_policy_attachment.node_worker,
-    aws_iam_role_policy_attachment.node_cni,
     aws_iam_role_policy.node_ecr_pull,
+    aws_iam_role_policy.node_pod_identity,
+    aws_eks_addon.pod_identity_agent,
     aws_eks_addon.vpc_cni,
   ]
   tags = { Name = "${var.project}-workers" }
