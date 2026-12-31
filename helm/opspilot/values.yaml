@@ -6,7 +6,7 @@ image:
 existingSecretName: opspilot-secrets
 ai:
   mode: mock
-  model: claude-sonnet-5-6
+  model: gpt-6-luna
   timeoutSeconds: "12"
 replicas:
   backend: 2

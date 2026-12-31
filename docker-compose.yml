@@ -21,11 +21,11 @@ services:
       CORS_ORIGINS: http://localhost:5173,http://localhost:8080
       TRUST_PROXY_HEADERS: "true"
       AI_MODE: ${AI_MODE:-mock}
-      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
-      AI_MODEL: ${AI_MODEL:-claude-sonnet-5-6}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      AI_MODEL: ${AI_MODEL:-gpt-6-luna}
       AI_TIMEOUT_SECONDS: ${AI_TIMEOUT_SECONDS:-12}
-      AI_INPUT_USD_PER_1M: ${AI_INPUT_USD_PER_1M:-2}
-      AI_OUTPUT_USD_PER_1M: ${AI_OUTPUT_USD_PER_1M:-10}
+      AI_INPUT_USD_PER_1M: ${AI_INPUT_USD_PER_1M:-0.1}
+      AI_OUTPUT_USD_PER_1M: ${AI_OUTPUT_USD_PER_1M:-0.5}
     depends_on: {db: {condition: service_healthy}}
     ports: ["127.0.0.1:${BACKEND_HOST_PORT:-8000}:8000"]
     healthcheck:

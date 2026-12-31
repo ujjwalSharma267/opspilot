@@ -45,7 +45,7 @@ flowchart LR
   A --> DB[(PostgreSQL)]
   A --> AI[AI service layer]
   AI -->|AI_MODE=mock| M[Deterministic draft]
-  AI -->|optional API key| L[Anthropic Messages API]
+  AI -->|optional OPENAI_API_KEY| L[OpenAI Responses API]
   A --> O[JSON logs + Prometheus metrics]
   C[GitHub Actions] --> I[Build + test + scan images]
   I --> H[Helm / Kubernetes]
@@ -86,21 +86,23 @@ List endpoints support pagination. Incidents support `search`, `status`, `severi
 ## AI behaviour and safety
 
 - `AI_MODE=mock` is the default and creates deterministic summary or postmortem drafts from incident fields and timeline events.
-- Optional Anthropic mode uses `ANTHROPIC_API_KEY`, `AI_MODEL` and `AI_TIMEOUT_SECONDS`. Drafts are bounded, validated and labeled for human review.
+- Optional OpenAI mode uses `OPENAI_API_KEY`, `AI_MODEL` and `AI_TIMEOUT_SECONDS`. Drafts are bounded, validated and labeled for human review.
 - The provider call has a 12-second timeout. Provider failures return HTTP 502 without exposing provider internals.
 - Incident text is treated as untrusted data, input fields are bounded, and generated output is capped. UI labels the result as a draft requiring human review.
 - Never paste secrets or personal data into incident descriptions. Provider usage/cost reconciliation must use provider billing data; the sample's estimated cost is not a billing-grade measurement.
 
-When `AI_MODE=anthropic` is selected without `ANTHROPIC_API_KEY`, the app intentionally falls back to mock mode. AI requests are rate-limited in process; this limit is not shared between replicas.
+When `AI_MODE=openai` is selected without `OPENAI_API_KEY`, the app intentionally falls back to mock mode. AI requests are rate-limited in process; this limit is not shared between replicas. OpenAI mode sends the bounded incident description and timeline to the OpenAI API; do not include secrets or sensitive personal data in incidents.
 
 Example optional `.env` settings:
 
 ```dotenv
-AI_MODE=anthropic
-ANTHROPIC_API_KEY=replace_me
-AI_MODEL=claude-sonnet-5-6
+AI_MODE=openai
+OPENAI_API_KEY=replace_me
+AI_MODEL=gpt-6-luna
 AI_TIMEOUT_SECONDS=12
 ```
+
+Create `OPENAI_API_KEY` from the OpenAI API platform. A ChatGPT subscription or ChatGPT login does not itself provide API access or API billing.
 
 ## Development and tests
 
@@ -140,7 +142,7 @@ The automated tests cover health, seeded login, Viewer RBAC denial, incident cre
 - Multi-stage backend and frontend Dockerfiles; containers run as non-root users.
 - Compose includes PostgreSQL and backend health gating, an Nginx `/api` proxy, frontend health checks and persistent storage.
 - Helm chart under `helm/opspilot` contains frontend/backend Deployments and Services, Ingress, ConfigMap, Secret reference example, probes, resource requests/limits, HPA and a basic NetworkPolicy.
-- The chart expects a managed/external PostgreSQL database and a pre-created `opspilot-secrets` Secret containing `DATABASE_URL` and `JWT_SECRET`; include `ANTHROPIC_API_KEY` only when real-provider mode is enabled. Populate it through an approved Secrets Manager integration. Secret values are not stored in Helm values. Its pre-install/pre-upgrade Job runs Alembic before the backend rollout; install a metrics server for HPA metrics.
+- The chart expects a managed/external PostgreSQL database and a pre-created `opspilot-secrets` Secret containing `DATABASE_URL` and `JWT_SECRET`; include `OPENAI_API_KEY` only when real-provider mode is enabled. Populate it through an approved Secrets Manager integration. Secret values are not stored in Helm values. Its pre-install/pre-upgrade Job runs Alembic before the backend rollout; install a metrics server for HPA metrics.
 - Helm disables local demo account seeding. After the first install, create the first admin interactively from a private operator session: `kubectl exec -it deploy/opspilot-backend -n opspilot -- python -m app.bootstrap_admin admin@example.com "Ops Admin"`. The command prompts for a 12+ character password and refuses to run when an admin already exists. For dev, use the `opspilot-dev` namespace.
 - Production values reference the pre-created `opspilot-tls` TLS Secret. Create it before installing the chart and replace the example hostname with the real frontend hostname.
 
@@ -202,7 +204,7 @@ Alert proposal: `monitoring/alerts.yml` triggers a warning when the 5-minute ser
 
 ### Key and database password rotation
 
-- **Anthropic key:** create a replacement key in the provider console, update the local `.env` or production secret-manager entry, restart/roll the backend, verify an AI draft, then revoke the old key. Never put the key in Terraform variables or image build args.
+- **OpenAI API key:** create a replacement key in the OpenAI API platform, update the local `.env` or production secret-manager entry, restart/roll the backend, verify an AI draft, then revoke the old key. Never put the key in Terraform variables or image build args.
 - **JWT secret:** generate a new random value of at least 32 characters, update the local `.env` or production secret-manager entry and roll the backend. All existing access tokens become invalid and users must sign in again. Coordinate all replicas so they use the same value.
 - **Database password:** for the Compose demo, stop the app, update `POSTGRES_PASSWORD` and the PostgreSQL role password together, then restart. For AWS, rotate the RDS-managed credential through Secrets Manager and update/reload the Kubernetes `DATABASE_URL` secret via the chosen external-secrets integration. Verify `/ready` after rollout. Do not print secret values in shell history or logs.
 

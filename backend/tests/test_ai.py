@@ -1,6 +1,7 @@
 import asyncio
 import importlib
 import json
+from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 
@@ -71,14 +72,81 @@ def test_incident_delimiters_cannot_be_closed_by_user_text():
     assert json.loads(encoded)["description"] == malicious_text
 
 
+def test_openai_provider_returns_validated_draft_and_usage(monkeypatch):
+    class FakeResponses:
+        async def create(self, **kwargs):
+            assert kwargs["model"] == "gpt-6-luna"
+            assert kwargs["text"] == {"format": {"type": "json_object"}}
+            return SimpleNamespace(
+                output_text='{"summary":"Queue delay is under investigation."}',
+                usage=SimpleNamespace(input_tokens=100, output_tokens=20),
+            )
+
+    class FakeOpenAI:
+        def __init__(self, api_key, timeout):
+            assert api_key == "unit-test-key"
+            assert timeout == 12
+            self.responses = FakeResponses()
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(ai, "AsyncOpenAI", FakeOpenAI)
+    monkeypatch.setenv("AI_MODE", "openai")
+    monkeypatch.setenv("OPENAI_API_KEY", "unit-test-key")
+    monkeypatch.setenv("AI_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("AI_INPUT_USD_PER_1M", "0.1")
+    monkeypatch.setenv("AI_OUTPUT_USD_PER_1M", "0.5")
+    result = asyncio.run(
+        ai.generate_incident_draft(
+            {
+                "title": "Queue delay",
+                "description": "Workers stalled",
+                "severity": "SEV2",
+                "status": "investigating",
+                "service": "Queue API",
+                "timeline": [],
+            },
+            "summary",
+        )
+    )
+
+    assert result["mode"] == "openai"
+    assert result["model"] == "gpt-6-luna"
+    assert result["usage"] == {"input_tokens": 100, "output_tokens": 20}
+    assert result["estimated_cost_usd"] == 0.00002
+    assert "Queue delay" in result["summary"]
+
+
+def test_openai_mode_without_key_falls_back_to_mock(monkeypatch):
+    monkeypatch.setenv("AI_MODE", "openai")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    result = asyncio.run(
+        ai.generate_incident_draft(
+            {
+                "title": "Fallback incident",
+                "description": "No provider key is configured",
+                "severity": "SEV3",
+                "status": "open",
+                "service": "Portal",
+                "timeline": [],
+            },
+            "summary",
+        )
+    )
+
+    assert result["mode"] == "mock"
+    assert "Fallback incident" in result["summary"]
+
+
 def test_provider_timeout_returns_friendly_502(monkeypatch):
     async def slow_generate(self, system, user):
         await asyncio.sleep(0.1)
         return '{"summary":"late"}', 1, 1
 
-    monkeypatch.setattr(ai.AnthropicProvider, "generate", slow_generate)
-    monkeypatch.setenv("AI_MODE", "anthropic")
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "unit-test-key")
+    monkeypatch.setattr(ai.OpenAIProvider, "generate", slow_generate)
+    monkeypatch.setenv("AI_MODE", "openai")
+    monkeypatch.setenv("OPENAI_API_KEY", "unit-test-key")
     monkeypatch.setenv("AI_TIMEOUT_SECONDS", "0.01")
     with TestClient(app) as client:
         auth = client.post(
