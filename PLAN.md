@@ -27,7 +27,7 @@ Success: clone, run `docker compose up --build`, log in, create an incident, see
 - Backend: Python, FastAPI, Pydantic, SQLAlchemy via SQLModel, Alembic, PostgreSQL. SQLite only in tests.
 - Frontend: React + Vite + TypeScript, React Router, TanStack Query, Recharts. Plain CSS or Tailwind.
 - Auth: seeded users + login, hashed passwords (argon2 or bcrypt), JWT access token, 30 minute expiry. No public register.
-- AI: provider-agnostic interface. `AI_MODE=mock` is the default. One real provider (OpenAI).
+- AI: provider-agnostic interface. Local Compose uses `AI_MODE=openai` and falls back to deterministic mock mode when no OpenAI API key is configured. One real provider (OpenAI).
 - No Redis and no worker.
 - Infra: Helm chart, Terraform for EKS + RDS (validate only), GitHub Actions.
 

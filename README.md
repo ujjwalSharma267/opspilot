@@ -85,8 +85,8 @@ List endpoints support pagination. Incidents support `search`, `status`, `severi
 
 ## AI behaviour and safety
 
-- `AI_MODE=mock` is the default and creates deterministic summary or postmortem drafts from incident fields and timeline events.
-- Optional OpenAI mode uses `OPENAI_API_KEY`, `AI_MODEL` and `AI_TIMEOUT_SECONDS`. Drafts are bounded, validated and labeled for human review.
+- Docker Compose defaults to `AI_MODE=openai` and uses `OPENAI_API_KEY`, `AI_MODEL` and `AI_TIMEOUT_SECONDS`. It also accepts `LLM_API_KEY` as a fallback key name. Drafts are bounded, validated and labeled for human review.
+- Mock mode creates deterministic summary or postmortem drafts from incident fields and timeline events.
 - The provider call has a 12-second timeout. Provider failures return HTTP 502 without exposing provider internals.
 - Incident text is treated as untrusted data, input fields are bounded, and generated output is capped. UI labels the result as a draft requiring human review.
 - Never paste secrets or personal data into incident descriptions. Provider usage/cost reconciliation must use provider billing data; the sample's estimated cost is not a billing-grade measurement.
