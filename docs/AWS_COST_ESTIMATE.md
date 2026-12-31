@@ -1,6 +1,6 @@
 # AWS Infrastructure Cost Estimate (Rough, Plan-Only)
 
-> **Estimate disclaimer:** Numbers below are indicative **on-demand monthly USD estimates** for `ap-south-1` (Mumbai) based on the resources declared in [infrastructure/terraform](file:///d:/opspilot/infrastructure/terraform). Terraform has **not** been applied; actual billing depends on AWS pricing changes, data transfer, log volume, and tax.
+> **Estimate disclaimer:** Numbers below are indicative **on-demand monthly USD estimates** for `ap-south-1` (Mumbai) based on the resources declared in [infrastructure/terraform](../infrastructure/terraform). Terraform has **not** been applied; actual billing depends on AWS pricing changes, data transfer, log volume, and tax.
 
 ## Baseline Architecture Cost (`ap-south-1`, 730 hrs/month)
 

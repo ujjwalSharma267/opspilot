@@ -24,7 +24,8 @@ A local-first internal operations portal built for the Brudite Software Associat
 14. [Observability, SLOs & Alert Proposal](#observability-slos--alert-proposal)
 15. [Security Notes, Key Rotation & Known Limits](#security-notes-key-rotation--known-limits)
 16. [Demo Walkthrough](#demo-walkthrough)
-17. [AI-Use Disclosure & License](#ai-use-disclosure--license)
+17. [AI-Use Disclosure](#ai-use-disclosure)
+18. [License](#license)
 
 ---
 
@@ -35,9 +36,10 @@ A local-first internal operations portal built for the Brudite Software Associat
 - **Automatic MTTR Calculation** — `resolved_at` is stamped when an incident transitions to `resolved`; average MTTR is computed across resolved and closed incidents and displays `No data` when none exist yet.
 - **Service Inventory Protection** — Track services by team owner, environment (`dev` / `staging` / `prod`), repository URL, and health (`healthy` / `degraded` / `down`). Service names are unique *per environment*. Services cannot be deleted while incidents or deployments reference them (`409 Conflict`).
 - **Deployment History** — Record releases with version/commit SHA, environment, status (`pending` / `succeeded` / `failed` / `rolled_back`), and actor, filterable by service.
-- **Server-Side RBAC & User Management** — JWT authentication (30-minute expiry), bcrypt password hashing, and API-enforced role guards. Admins can create accounts, change roles, and activate/deactivate users (with safety locks preventing self-lockout or removing the last active admin).
+- **Server-Side RBAC, Refresh-Token Rotation & Audit Log** — JWT authentication (30-minute expiry), bcrypt password hashing, SHA-256 hashed rotating refresh tokens with **whole-family revocation on reuse detection**, append-only `audit_logs` across logins/logouts/mutations (Admin `/audit` UI), and Admin user management (`/users`) with safety locks preventing self-lockout or removing the last active admin.
+- **Dashboard Caching & Async AI Jobs** — 10-second in-process TTL cache on `GET /api/dashboard` (`X-Cache: hit|miss`, invalidated on mutations) and an optional async AI draft job API (`202 Accepted` via FastAPI `BackgroundTasks`).
 - **AI Summary & Postmortem Drafts** — Deterministic mock mode out of the box or optional Google Gemini REST integration with structured JSON schema validation, prompt-injection delimiter escaping, timeouts, and explicit `HUMAN REVIEW REQUIRED` labeling.
-- **Production-Ready Delivery Artifacts** — Multi-stage non-root Dockerfiles, GitHub Actions CI with Trivy & Gitleaks scanning, Helm chart for dev/prod Kubernetes, Prometheus metrics/alert rule, and plan/validate-only AWS Terraform modules.
+- **Production-Ready Delivery Artifacts** — Multi-stage non-root Dockerfiles, GitHub Actions CI with Trivy CVE gate, CycloneDX SBOMs & Gitleaks, `.pre-commit-config.yaml`, Helm chart for dev/prod Kubernetes (+ blue-green/canary guide), Prometheus metrics/alert rule, ADRs, AWS cost estimate, and plan/validate-only AWS Terraform modules.
 
 ---
 
@@ -135,6 +137,7 @@ docker compose down -v   # Stops containers AND deletes local database contents 
    - Click **Draft summary** or **Draft postmortem** to open the AI modal explicitly labeled `HUMAN REVIEW REQUIRED`.
 5. **Deployments (`/deployments`)** — *(Engineer/Admin)* Record a deployment (service, version/SHA, environment, status). Filter deployment history by service to correlate releases with incidents.
 6. **Users (`/users`)** — *(Admin only)* Create accounts (12+ character password), switch roles, or activate/deactivate users. Deactivated users cannot log in or use existing tokens.
+7. **Audit Log (`/audit`)** — *(Admin only)* Inspect the paginated append-only trail of logins, logouts, token-reuse detections, and user/service/incident/AI/deployment mutations correlated by `request_id`.
 
 ### Role-Based Access Matrix
 
@@ -143,9 +146,10 @@ docker compose down -v   # Stops containers AND deletes local database contents 
 | Read dashboard, services, incidents, deployments | ✅ | ✅ | ✅ |
 | Create/edit incidents, advance status, add comments | ❌ (403) | ✅ | ✅ |
 | Record deployments | ❌ (403) | ✅ | ✅ |
-| Generate AI summary / postmortem drafts | ❌ (403) | ✅ | ✅ |
+| Generate AI summary / postmortem drafts (sync & async) | ❌ (403) | ✅ | ✅ |
 | Create / update / delete services | ❌ (403) | ❌ (403) | ✅ |
 | List / create / edit / deactivate users & roles | ❌ (403) | ❌ (403) | ✅ |
+| View security & mutation audit logs | ❌ (403) | ❌ (403) | ✅ |
 
 Role checks are enforced server-side via FastAPI dependencies—never only by hiding frontend buttons.
 
@@ -159,6 +163,7 @@ opspilot/
 ├── docker-compose.yml               # Local stack: db, backend, frontend, backend-test (profile)
 ├── Makefile                         # Convenience commands (up, build, test, down)
 ├── .env.example                     # Sample environment variables (copy to .env)
+├── .pre-commit-config.yaml          # Pre-commit hooks (ruff, black, gitleaks, hygiene checks)
 ├── LICENSE                          # MIT License
 │
 ├── backend/                         # Python 3.12 + FastAPI API
@@ -168,23 +173,25 @@ opspilot/
 │   ├── alembic.ini                  # Alembic configuration
 │   ├── alembic/
 │   │   ├── env.py                   # Migration runner wired to DATABASE_URL & SQLModel metadata
-│   │   └── versions/                # 0001_initial -> 0002_user_is_active -> 0003_core_api -> 0004_uuid_data_model
+│   │   └── versions/                # 0001_initial -> 0002 -> 0003 -> 0004_uuid -> 0005_audit_and_refresh_tokens
 │   ├── app/
-│   │   ├── main.py                  # REST routes, middleware, rate limiter, metrics, error handlers, demo seed
-│   │   ├── models.py                # SQLModel tables: User, Service, Incident, IncidentEvent, Deployment
+│   │   ├── main.py                  # REST routes, middleware, rate limiter, cache, AI jobs, audit, metrics
+│   │   ├── models.py                # SQLModel tables: User, Service, Incident, IncidentEvent, Deployment, AuditLog, RefreshToken
 │   │   ├── database.py              # SQLAlchemy engine (pool_pre_ping) & get_db() session generator
-│   │   ├── security.py              # bcrypt hashing, 30-min HS256 JWT, current_user & require_roles guards
+│   │   ├── security.py              # bcrypt hashing, 30-min HS256 JWT, SHA-256 refresh tokens, RBAC guards
 │   │   ├── bootstrap_admin.py       # Interactive CLI to create the first admin when seeding is disabled
+│   │   ├── seed_demo.py             # Idempotent CLI to seed demo users, services, incidents & deployments
 │   │   └── ai/
 │   │       └── service.py           # LLMProvider protocol, MockProvider, GeminiProvider, safety checks
-│   └── tests/                       # Isolated pytest suite (SQLite + reset rate buckets)
-│       ├── conftest.py              # Per-test DB & rate-limiter fixture
+│   └── tests/                       # Isolated pytest suite (33 tests; SQLite + reset rate buckets/cache/jobs)
+│       ├── conftest.py              # Per-test DB, rate-limiter, cache & AI job fixture
 │       ├── test_smoke.py            # /health, login, /metrics, X-Request-ID, seed guard
 │       ├── test_auth.py             # Auth flows & 13-endpoint Viewer 403 RBAC matrix
 │       ├── test_api.py              # Incident lifecycle, MTTR, services, deployments, users, PATCH
 │       ├── test_core_api.py         # Filters, pagination, timelines, env-scoped uniqueness
 │       ├── test_ai.py               # Mock/Gemini adapters, truncation, prompt escaping, 429 & timeout 502
-│       └── test_uuid_migration.py   # Verifies Alembic 0003 -> 0004 preserves data
+│       ├── test_uuid_migration.py   # Verifies Alembic 0003 -> 0004 preserves data
+│       └── test_bonus_features.py   # Refresh rotation/reuse, audit RBAC, cache, async AI jobs, migration 0005
 │
 ├── frontend/                        # React 18 + TypeScript + Vite SPA
 │   ├── Dockerfile                   # 2-stage build: Node build -> Nginx Alpine (non-root USER nginx)
@@ -198,9 +205,10 @@ opspilot/
 │       ├── main.tsx                 # Routing, auth context, api() client, all pages, charts & AI modal
 │       └── style.css                # Portal styling
 │
-├── .github/workflows/ci.yml         # CI: backend, frontend, Helm/TF validate, Gitleaks, Docker + Trivy
+├── .github/workflows/ci.yml         # CI: backend, frontend, Helm/TF validate, Gitleaks, Docker + Trivy + SBOM
 ├── helm/opspilot/                   # Kubernetes Helm chart
 │   ├── Chart.yaml                   # Chart metadata
+│   ├── DEPLOYMENT_STRATEGIES.md     # Blue-green & canary rollout guide (Argo Rollouts + Helm rollback)
 │   ├── values.yaml                  # Shared defaults
 │   ├── values-dev.yaml              # Dev overrides (1 replica, no HPA)
 │   ├── values-prod.yaml             # Prod overrides (3 replicas, HPA 3-12, TLS secret)
@@ -214,7 +222,9 @@ opspilot/
 │       └── database/                # Encrypted private RDS PostgreSQL 16 + Secrets Manager password
 ├── monitoring/alerts.yml            # Proposed Prometheus 5xx alert rule
 └── docs/                            # Supporting documentation
+    ├── adr/                         # 4 Architecture Decision Records (0001–0004)
     ├── ARCHITECTURE.md              # Request path, decisions & SLO proposals
+    ├── AWS_COST_ESTIMATE.md         # Rough monthly ap-south-1 cost estimate & optimization tips
     ├── THREAT_MODEL.md              # Assets, trust boundaries, threats & mitigations
     ├── DEMO_SCRIPT.md               # 10-minute reviewer walkthrough script
     └── secret.example.yaml          # Kubernetes Secret template (fill out of band)
@@ -231,7 +241,7 @@ opspilot/
 | **FastAPI + Uvicorn** | High-speed async REST API with automatic Pydantic validation, dependency-injected auth/DB sessions, and auto-generated Swagger docs at `/docs`. |
 | **SQLModel + SQLAlchemy 2.0** | Typed ORM models that map Python classes to SQL tables and prevent SQL injection. |
 | **PostgreSQL 16 (`psycopg`)** | Reliable runtime database with UUID primary keys, timezone-aware UTC timestamps, unique constraints, and composite indexes. |
-| **Alembic** | Versioned database schema migrations (`0001`–`0004`) for repeatable, auditable upgrades. |
+| **Alembic** | Versioned database schema migrations (`0001`–`0005`) for repeatable, auditable upgrades and rollbacks. |
 | **python-jose + passlib (`bcrypt`)** | Short-lived HS256 JWT tokens and salted bcrypt password hashes (72-byte limit enforced). |
 | **httpx** | Async HTTP client for Gemini REST calls with strict timeout handling. |
 | **prometheus-client** | Exposes request counters and latency histograms at `/metrics` with route templates (avoiding high-cardinality UUID labels). |
@@ -323,12 +333,15 @@ All primary identifiers are **UUIDs** and all database timestamps are **UTC**:
 - `incidents`: `title`, `description`, `severity`, `status`, `service_id` FK, `assignee_id` FK, `assignee_label`, `created_by` FK, `resolved_at` (used for MTTR), `closed_at`, timestamps. Composite index on `(status, severity, service_id)`.
 - `incident_events`: append-only timeline entries (`comment`, `status_change`, `edit`) linked to `incident_id` (`ON DELETE CASCADE`) and `author_id`.
 - `deployments`: `service_id` FK, `version`, `environment`, `status`, `deployed_by_id` FK, `deployed_by_label`, `deployed_at`, timestamps. Composite index on `(service_id, deployed_at)`.
+- `audit_logs`: append-only security & mutation records (`actor_id`, `actor_email`, `action`, `resource_type`, `resource_id`, `details_json`, `request_id`, `created_at`). Indexed on `action`, `(resource_type, resource_id)`, and `created_at`.
+- `refresh_tokens`: SHA-256 token hashes only (`token_hash` unique), `user_id` FK (`ON DELETE CASCADE`), `family_id` (for reuse-detection revocation), `expires_at`, `revoked_at`, `replaced_by_id`.
 
 **Alembic migration evolution (`backend/alembic/versions/`):**
 1. `0001_initial` — Initial integer-key schema (`users`, `services`, `incidents`, `incident_updates`, `deployments`).
 2. `0002_user_is_active` — Added `is_active` flag to `users`.
 3. `0003_core_api` — Added `incident_events`, `updated_at`, `closed_at`, composite indexes, normalized `production` → `prod`, and copied `incident_updates` into `incident_events`.
 4. `0004_uuid_data_model` — Migrated all primary/foreign keys to UUIDs, linked assignee/deployer user FKs, normalized deployment statuses (`success` → `succeeded`, `in_progress` → `pending`), and dropped legacy `incident_updates`. **Intentionally irreversible** without restoring a pre-migration backup.
+5. `0005_audit_and_refresh_tokens` — Added append-only `audit_logs` and `refresh_tokens` tables with clean `downgrade()` support.
 
 ---
 
@@ -426,7 +439,7 @@ npm ci
 npm run build   # Runs eslint (--max-warnings 0), tsc --noEmit, and vite build
 ```
 
-**What the automated suite covers:** `/health`, `/ready`, `/metrics`, `X-Request-ID`, disabled demo seeding, seeded logins, a 13-endpoint Viewer RBAC `403` matrix, incident creation/editing/lifecycle/comments, invalid transitions (`422`), MTTR calculation (and empty `None` state), service delete protection (`409`), environment-scoped service uniqueness, user creation/pagination/patching, AI mock determinism, input truncation, `<incident_data>` delimiter escaping, mocked Gemini HTTP calls (`200`, `429`, timeout → `502`), and the Alembic `0003` → `0004` UUID migration.
+**What the automated suite covers (33 tests):** `/health`, `/ready`, `/metrics`, `X-Request-ID`, disabled demo seeding, seeded logins, a 13-endpoint Viewer RBAC `403` matrix, refresh-token rotation + reuse-detection family revocation + logout, Admin-only audit logs, dashboard cache hit/invalidation (`X-Cache`), async AI background jobs (`202` → poll), incident creation/editing/lifecycle/comments, invalid transitions (`422`), MTTR calculation (and empty `None` state), service delete protection (`409`), environment-scoped service uniqueness, user creation/pagination/patching, AI mock determinism, input truncation, `<incident_data>` delimiter escaping, mocked Gemini HTTP calls (`200`, `429`, timeout → `502`), and Alembic migrations `0003` → `0004` (UUID) and `0005` (audit + refresh tokens upgrade/downgrade).
 
 ---
 
@@ -550,7 +563,7 @@ See [docs/DEMO_SCRIPT.md](docs/DEMO_SCRIPT.md) for the full 10-minute walkthroug
 
 ## AI-Use Disclosure
 
-AI coding assistants (ChatGPT / Antigravity) were used to help scaffold and iterate on the FastAPI backend, React frontend, Helm/Terraform configs, tests, and documentation, as well as to audit the repository against the assignment specification. I ran and verified the Docker Compose stack, test suite, linters, Helm chart, and Terraform validation locally, reviewed security and configuration decisions (including switching the LLM adapter from OpenAI to Gemini with mock fallback and structured schema validation, restoring backend hardening, and adding the Admin Users and Incident Edit UI flows), and take ownership of explaining and modifying every file during the walkthrough.
+AI coding assistants (ChatGPT / Antigravity) were used to help scaffold and iterate on the FastAPI backend, React frontend, Helm/Terraform configs, tests, and documentation, as well as to audit the repository against the assignment specification. I ran and verified the Docker Compose stack, test suite (33 tests), linters, Helm chart, Terraform validation, and GitHub Actions CI locally and remotely, reviewed all security and architecture decisions (including Gemini integration with mock fallback, backend hardening, refresh-token rotation, audit logging, dashboard caching, async AI jobs, CycloneDX SBOMs, ADRs, AWS cost estimate, Admin Users/Audit UI, and Incident Edit UI), and take ownership of explaining and modifying every file during the walkthrough.
 
 ## License
 

@@ -4,18 +4,21 @@
 Browser -> React/Vite served by Nginx -> FastAPI -> SQLAlchemy -> PostgreSQL. FastAPI exposes REST resources and OpenAPI at `/docs`. The AI adapter uses Gemini when configured, otherwise deterministic mock mode.
 
 ## Data model
-- `users`: identity, bcrypt password hash and role.
-- `services`: owner, environment, repository and health state.
+- `users`: identity, bcrypt password hash, role, and active state.
+- `services`: owner, environment, repository and health state (unique per environment).
 - `incidents`: service, severity, lifecycle state, assignee and timestamps.
-- `incident_events`: append-only comments/status notes that form the incident timeline.
+- `incident_events`: append-only comments/edits/status notes that form the incident timeline.
 - `deployments`: service, version, environment, result and actor.
+- `audit_logs`: append-only security and mutation log correlated by `request_id` (Admin-only read).
+- `refresh_tokens`: SHA-256 hashed rotating refresh tokens with family-based reuse revocation.
 
 ## Operational decisions
 - PostgreSQL is the runtime database; SQLite is only used in isolated tests.
-- JWTs expire after 30 minutes. RBAC is enforced by FastAPI dependencies.
-- AI text is a draft and must be reviewed by an engineer. Incident text is treated as untrusted data.
-- Terraform is plan/validate only for this assignment; no AWS resources are created.
-- Compose is the primary reviewer path. Helm provides Kubernetes manifests for backend and frontend.
+- JWT access tokens expire after 30 minutes; refresh tokens rotate on use and revoke the whole family on reuse. RBAC is enforced by FastAPI dependencies.
+- `GET /api/dashboard` uses a 10-second in-process TTL cache (`X-Cache: hit|miss`), invalidated on service, incident, and deployment mutations.
+- AI text is a draft and must be reviewed by an engineer. Incident text is treated as untrusted data. Optional async drafts run via FastAPI `BackgroundTasks` (`202` + polling).
+- Terraform is plan/validate only for this assignment; no AWS resources are created. See [AWS_COST_ESTIMATE.md](AWS_COST_ESTIMATE.md) and [adr/](adr/) for recorded decisions.
+- Compose is the primary reviewer path. Helm provides Kubernetes manifests (see [../helm/opspilot/DEPLOYMENT_STRATEGIES.md](../helm/opspilot/DEPLOYMENT_STRATEGIES.md) for blue-green/canary rollouts).
 
 ## SLO proposals
 - Availability: 99.5% successful API requests per rolling 30 days, excluding planned maintenance.

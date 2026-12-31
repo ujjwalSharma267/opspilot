@@ -1,13 +1,13 @@
 # 10-minute reviewer walkthrough
 
 1. **Start (1 min):** From a clean clone run `cp .env.example .env` and `docker compose up --build`. Open `http://localhost:8080` and explain Compose service health dependencies.
-2. **Dashboard (1 min):** Sign in as Admin. Explain incident severity counts, service health, seven-day deployments and average MTTR.
-3. **Service administration (1 min):** Create a test service, change its health state, and show that only Admin can manage services. Attempt deletion after recording a deployment to show history protection.
-4. **Incident workflow (2 min):** Create a SEV2 incident, search/filter it, open its detail and add a timeline comment. Advance Open -> Investigating -> Resolved and show computed MTTR.
-5. **AI draft (1 min):** Generate summary and postmortem in default mock mode. Explain that likely root cause is explicitly unverified. If an LLM key is configured, explain timeout, token accounting and cost estimate.
-6. **RBAC (1 min):** Log out and sign in as Viewer. Show dashboard and incident read access; attempt a mutation through `/docs` and show HTTP 403.
-7. **Operations (1 min):** Open `/health`, `/ready`, `/metrics` and `/docs`. Explain request IDs, counters, latency histogram and alert rule.
-8. **Delivery (2 min):** Walk through multi-stage Dockerfiles, GitHub Actions, Trivy/Gitleaks, Helm chart and Terraform. State clearly that Terraform is validation/plan-only and has not been applied to AWS.
+2. **Dashboard (1 min):** Sign in as Admin. Explain incident severity counts, service health, seven-day deployments, average MTTR, and the 10-second TTL cache (`X-Cache: miss` → `hit`).
+3. **Service administration (1 min):** Create a test service, change its health state, and show that only Admin can manage services. Attempt deletion after recording a deployment to show history protection (`409`).
+4. **Incident workflow (2 min):** Create a SEV2 incident, search/filter it, open its detail, use **Edit details**, and add a timeline comment. Advance Open -> Investigating -> Resolved and show computed MTTR.
+5. **AI draft (1 min):** Generate summary and postmortem in default mock mode (or Gemini if configured). Show the `HUMAN REVIEW REQUIRED` label, explain prompt-injection defenses, timeout/cost logging, and mention the async `ai-summary/jobs` (`202`) endpoint.
+6. **RBAC, Users & Audit Log (1 min):** Show `/users` and `/audit` as Admin (showing login and mutation records correlated by `request_id`). Log out (revoking refresh-token family) and sign in as Viewer; show read access and confirm mutations return HTTP `403`.
+7. **Operations (1 min):** Open `/health`, `/ready`, `/metrics` and `/docs`. Explain sanitized request IDs, structured JSON logs (`user_id`/`incident_id`), route-templated Prometheus metrics, and `monitoring/alerts.yml`.
+8. **Delivery & ADRs (2 min):** Walk through multi-stage Dockerfiles, `.pre-commit-config.yaml`, GitHub Actions (Trivy gate, CycloneDX SBOMs, Gitleaks), Helm chart (+ `DEPLOYMENT_STRATEGIES.md`), ADRs (`docs/adr/`), `docs/AWS_COST_ESTIMATE.md`, and plan-only Terraform. State clearly that Terraform has not been applied to AWS.
 
 ## Demo credentials
 
