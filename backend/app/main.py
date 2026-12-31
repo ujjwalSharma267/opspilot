@@ -1,4 +1,4 @@
-import os, logging, uuid, time
+import os, logging, uuid, time, json
 from uuid import UUID
 from collections import defaultdict, deque
 from datetime import datetime, timezone, timedelta
@@ -55,6 +55,7 @@ app.add_middleware(
 @app.middleware("http")
 async def request_context(request: Request, call_next):
     request_id = request.headers.get("X-Request-ID", str(uuid.uuid4()))[:100]
+    request.state.request_id = request_id
     started = time.perf_counter()
     limit_rule = next(
         (
@@ -79,8 +80,10 @@ async def request_context(request: Request, call_next):
                     "error": {
                         "code": "rate_limited",
                         "message": "Too many requests; retry later",
+                        "request_id": request_id,
                     }
                 },
+                headers={"X-Request-ID": request_id},
             )
         bucket.append(now)
     response = await call_next(request)
@@ -95,12 +98,20 @@ async def request_context(request: Request, call_next):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    path_params = request.scope.get("path_params", {})
     logger.info(
-        '{"event":"http_request","request_id":"%s","method":"%s","path":"%s","status":%s}',
-        request_id,
-        request.method,
-        request.url.path,
-        response.status_code,
+        json.dumps(
+            {
+                "event": "http_request",
+                "request_id": request_id,
+                "user_id": getattr(request.state, "user_id", None),
+                "incident_id": path_params.get("incident_id"),
+                "method": request.method,
+                "route": route_path,
+                "status": response.status_code,
+            },
+            separators=(",", ":"),
+        )
     )
     return response
 
@@ -117,8 +128,17 @@ async def http_error(request: Request, exc: StarletteHTTPException):
     }.get(exc.status_code, "request_error")
     return JSONResponse(
         status_code=exc.status_code,
-        content={"error": {"code": code, "message": str(exc.detail)}},
-        headers=exc.headers,
+        content={
+            "error": {
+                "code": code,
+                "message": str(exc.detail),
+                "request_id": getattr(request.state, "request_id", None),
+            }
+        },
+        headers={
+            **(exc.headers or {}),
+            "X-Request-ID": getattr(request.state, "request_id", ""),
+        },
     )
 
 
@@ -134,9 +154,11 @@ async def validation_error(request: Request, exc: RequestValidationError):
             "error": {
                 "code": "validation_error",
                 "message": "Request validation failed",
+                "request_id": getattr(request.state, "request_id", None),
                 "details": details,
             }
         },
+        headers={"X-Request-ID": getattr(request.state, "request_id", "")},
     )
 
 
@@ -149,8 +171,10 @@ async def unhandled_error(request: Request, exc: Exception):
             "error": {
                 "code": "internal_error",
                 "message": "An unexpected error occurred",
+                "request_id": getattr(request.state, "request_id", None),
             }
         },
+        headers={"X-Request-ID": getattr(request.state, "request_id", "")},
     )
 
 

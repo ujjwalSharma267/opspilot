@@ -43,11 +43,11 @@ flowchart LR
   A --> DB[(PostgreSQL)]
   A --> AI[AI service layer]
   AI -->|AI_MODE=mock| M[Deterministic draft]
-  AI -->|optional API key| L[OpenAI-compatible LLM]
+  AI -->|optional API key| L[Anthropic Messages API]
   A --> O[JSON logs + Prometheus metrics]
   C[GitHub Actions] --> I[Build + test + scan images]
   I --> H[Helm / Kubernetes]
-  T[Terraform plan only] --> AWS[AWS VPC / ECR / RDS design]
+  T[Terraform validation only] --> AWS[AWS VPC / ECR / EKS / RDS design]
 ```
 
 ### Data model
@@ -57,6 +57,8 @@ flowchart LR
 - `incidents`: service, severity, status, assignee, creator, timestamps; `resolved_at` is set when the incident transitions to resolved and is used for MTTR.
 - `incident_updates`: append-only timeline messages associated with an incident and user.
 - `deployments`: service, version/commit, environment, status, deployer and timestamp.
+
+All primary identifiers are UUIDs. Database timestamps are UTC. `incident_events` is the incident timeline; status changes and comments are represented there. Services cannot be deleted while incidents or deployments refer to them. Incident transitions are sequential (`open` → `investigating` → `resolved` → `closed`); average MTTR uses resolved and closed incidents and is unavailable when there is no resolved data.
 
 ## API overview
 
@@ -86,6 +88,8 @@ List endpoints support pagination. Incidents support `search`, `status`, `severi
 - The provider call has a 12-second timeout. Provider failures return HTTP 503 without exposing provider internals.
 - Incident text is treated as untrusted data, input fields are bounded, and generated output is capped. UI labels the result as a draft requiring human review.
 - Never paste secrets or personal data into incident descriptions. Provider usage/cost reconciliation must use provider billing data; the sample's estimated cost is not a billing-grade measurement.
+
+When `AI_MODE=anthropic` is selected without `ANTHROPIC_API_KEY`, the app intentionally falls back to mock mode. AI requests are rate-limited in process; this limit is not shared between replicas.
 
 Example optional `.env` settings:
 
@@ -164,23 +168,37 @@ The plan command requires AWS credentials and inspects the configured account; i
 Proposed initial objectives (to be measured, not claims of achieved production performance):
 
 - Availability: 99.5% successful API requests over a rolling 30-day window, excluding planned maintenance.
-- Latency: 95% of read API requests under 500 ms over 30 days.
+- Latency: p95 non-AI API latency under 300 ms over 30 days.
 - Error rate: fewer than 1% of non-4xx API responses over 30 days.
 
-Alert proposal: `monitoring/alerts.yml` triggers a warning when the 5-minute server-side 5xx ratio exceeds 5% for five minutes. Request counters and latency histograms are exposed at `/metrics`; labels use route templates rather than raw IDs to avoid high cardinality.
+Alert proposal: `monitoring/alerts.yml` triggers a warning when the 5-minute server-side 5xx ratio exceeds 5% for five minutes. Request counters and latency histograms are exposed at `/metrics`; labels use route templates rather than raw IDs to avoid high cardinality. These are proposed objectives and an alert rule, not measured service results. Prometheus must scrape `/metrics` and load the rule file for the alert to fire.
 
 ## Security notes and trade-offs
 
 - Passwords are bcrypt-hashed; JWTs expire after 30 minutes; RBAC checks are enforced server-side.
-- CORS is restricted to configured frontend origins; security headers and basic in-process auth/AI rate limits are added; secrets are environment variables and `.env` is ignored.
-- Never log passwords, bearer tokens or full AI prompts. The current rate limiter is in-process and intended for a single local instance; use a shared limiter for multiple replicas. Add persistent audit events for every mutation, refresh-token rotation, CSRF protection if cookie auth is introduced, and per-object authorization before production.
+- CORS is restricted to configured frontend origins; the frontend Nginx server sets CSP and browser security headers; basic in-process auth/AI rate limits are added; secrets are environment variables and `.env` is ignored.
+- Never log passwords, bearer tokens or full AI prompts. HTTP logs include request IDs and route/status data; AI logs include model and token counts without prompts. The current rate limiter is in-process and intended for a single local instance; use a shared limiter for multiple replicas. Add persistent audit events for every mutation, refresh-token rotation, CSRF protection if cookie auth is introduced, and per-object authorization before production.
 - The demo's service ownership model is global (not multi-tenant), as requested. A Viewer can read all incident detail and cannot mutate resources.
 - Service CRUD and user administration are admin-only. Incident state transitions are sequential; engineers can edit incident details and append comments. MTTR is captured on resolution.
-- Database migrations are supplied in `backend/alembic`; the backend container runs `alembic upgrade head` before starting the API. SQLAlchemy metadata creation remains available for local tests and bootstrap.
+- Database migrations are supplied in `backend/alembic`; Compose runs `alembic upgrade head` before starting the API and Helm runs it as a pre-deployment Job. SQLAlchemy metadata creation remains available for local tests and bootstrap.
+
+### Key and database password rotation
+
+- **Anthropic key:** create a replacement key in the provider console, update the local `.env` or production secret-manager entry, restart/roll the backend, verify an AI draft, then revoke the old key. Never put the key in Terraform variables or image build args.
+- **JWT secret:** generate a new random value of at least 32 characters, update the local `.env` or production secret-manager entry and roll the backend. All existing access tokens become invalid and users must sign in again. Coordinate all replicas so they use the same value.
+- **Database password:** for the Compose demo, stop the app, update `POSTGRES_PASSWORD` and the PostgreSQL role password together, then restart. For AWS, rotate the RDS-managed credential through Secrets Manager and update/reload the Kubernetes `DATABASE_URL` secret via the chosen external-secrets integration. Verify `/ready` after rollout. Do not print secret values in shell history or logs.
+
+### Known limits and next steps
+
+- Local demo credentials and Compose fallback secrets are public examples for local use only. They are not suitable for shared environments.
+- Rate limits and process state are local to each backend process. There is no distributed limiter, persistent audit trail, refresh token, MFA, or per-object ownership policy.
+- The chart expects external PostgreSQL and an existing Kubernetes Secret. Terraform does not provision an Ingress controller, external-secrets controller, or public TLS certificate. The EKS endpoint is private, so operators need private network access to administer it.
+- The SLOs are proposals; there is no production traffic or measured SLO report.
+- Next: add production identity and shared rate limiting, durable audit events, restore-tested backups, monitoring scrape/rule deployment, and a protected OIDC-based image release workflow.
 
 ## AI-use disclosure
 
-ChatGPT was used as an implementation assistant to help structure the repository, draft initial code/configuration, identify requirement coverage and prepare documentation. The candidate must review, run, understand, modify and be able to explain every submitted line. Any changes made after generation should be reflected honestly in this section before submission.
+ChatGPT was used as an implementation assistant to inspect the plan and codebase, help implement application and infrastructure changes, run local checks, and prepare documentation. The project owner should review and understand each submitted change and update this disclosure if additional tools or contributors are used.
 
 ## What I would do next with another week
 
