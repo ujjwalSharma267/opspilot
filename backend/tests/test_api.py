@@ -184,3 +184,63 @@ def test_admin_service_crud_and_deployment_history(client):
     assert (
         deleted.status_code == 409
     )  # service has a deployment history / referential integrity is preserved
+
+
+def test_patch_endpoints_accept_partial_updates_and_clear_assignees(client):
+    headers = auth(client, "admin@opspilot.dev", "AdminDemo!2026")
+    service = client.get("/api/services", headers=headers).json()["items"][0]
+    updated_service = client.patch(
+        f"/api/services/{service['id']}",
+        headers=headers,
+        json={"health": "down"},
+    )
+    assert updated_service.status_code == 200
+    assert updated_service.json()["health"] == "down"
+
+    assignee_id = client.get("/api/users/assignees", headers=headers).json()[0]["id"]
+    incident = client.post(
+        "/api/incidents",
+        headers=headers,
+        json={
+            "title": "Clear assignee test",
+            "description": "Verify partial edit and assignee removal.",
+            "service_id": service["id"],
+            "assignee_id": assignee_id,
+        },
+    ).json()
+    cleared = client.patch(
+        f"/api/incidents/{incident['id']}",
+        headers=headers,
+        json={"assignee_id": None},
+    )
+    assert cleared.status_code == 200
+    assert cleared.json()["assignee_id"] is None
+    assert cleared.json()["assignee"] is None
+
+
+def test_user_list_is_paginated_and_admin_can_patch_user(client):
+    headers = auth(client, "admin@opspilot.dev", "AdminDemo!2026")
+    created = client.post(
+        "/api/users",
+        headers=headers,
+        json={
+            "email": "patch.user@opspilot.dev",
+            "name": "Patch User",
+            "password": "StrongPassword!2026",
+            "role": "engineer",
+        },
+    )
+    assert created.status_code == 201
+    listed = client.get("/api/users?page=1&size=2", headers=headers)
+    assert listed.status_code == 200
+    assert listed.json()["size"] == 2
+    assert listed.json()["total"] >= 4
+
+    updated = client.patch(
+        f"/api/users/{created.json()['id']}",
+        headers=headers,
+        json={"name": "Updated User", "role": "viewer"},
+    )
+    assert updated.status_code == 200
+    assert updated.json()["name"] == "Updated User"
+    assert updated.json()["role"] == "viewer"

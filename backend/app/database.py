@@ -1,6 +1,7 @@
 import os
 from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker, DeclarativeBase
+from sqlalchemy.orm import sessionmaker
+from sqlmodel import SQLModel
 
 DATABASE_URL = os.getenv(
     "DATABASE_URL", "postgresql+psycopg://opspilot:opspilot@db:5432/opspilot"
@@ -15,8 +16,7 @@ engine = create_engine(
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 
 
-class Base(DeclarativeBase):
-    pass
+Base = SQLModel
 
 
 def get_db():

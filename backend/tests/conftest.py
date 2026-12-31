@@ -14,6 +14,7 @@ TEST_DB.unlink(missing_ok=True)
 os.environ["DATABASE_URL"] = f"sqlite:///{TEST_DB.as_posix()}"
 os.environ["JWT_SECRET"] = "test-secret-key-long-enough-for-tests"
 os.environ["AI_MODE"] = "mock"
+os.environ["SEED_DEMO_DATA"] = "true"
 
 
 @pytest.fixture(autouse=True)
@@ -23,6 +24,7 @@ def reset_rate_limit_buckets():
 
     RATE_BUCKETS.clear()
     Base.metadata.drop_all(bind=engine)
+    Base.metadata.create_all(bind=engine)
     startup()
     yield
     RATE_BUCKETS.clear()

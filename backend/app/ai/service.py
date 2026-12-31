@@ -16,6 +16,10 @@ class AIRequest(BaseModel):
     type: Literal["summary", "postmortem"]
 
 
+class Summary(BaseModel):
+    summary: str = Field(min_length=1, max_length=1000)
+
+
 class Postmortem(BaseModel):
     impact: str = Field(min_length=1, max_length=1200)
     timeline: list[str] = Field(min_length=1, max_length=12)
@@ -78,26 +82,51 @@ class AIProviderError(Exception):
 
 
 def _bounded_incident(incident: dict) -> str:
-    # Keep valid JSON while reserving space for delimiters and instructions.
-    safe = {key: value for key, value in incident.items()}
-    encoded = json.dumps(safe, default=str, ensure_ascii=False)
-    if len(encoded) <= MAX_INPUT_CHARS:
-        return encoded
-    safe["description"] = str(safe.get("description", ""))[:2000]
-    safe["timeline"] = (safe.get("timeline") or [])[:12]
-    safe["timeline"] = [
-        {k: str(v)[:300] for k, v in item.items()}
-        for item in safe["timeline"]
-        if isinstance(item, dict)
-    ]
-    for key in list(safe):
-        if key not in {"description", "timeline"} and isinstance(safe[key], str):
-            safe[key] = safe[key][:500]
-    encoded = json.dumps(safe, default=str, ensure_ascii=False)
-    while len(encoded) > MAX_INPUT_CHARS and safe["timeline"]:
-        safe["timeline"].pop()
-        encoded = json.dumps(safe, default=str, ensure_ascii=False)
-    return encoded[:MAX_INPUT_CHARS]
+    # Bound each field and shorten complete values so the result stays valid JSON.
+    safe = {
+        "title": str(incident.get("title", ""))[:500],
+        "description": str(incident.get("description", ""))[:6000],
+        "severity": str(incident.get("severity", ""))[:30],
+        "status": str(incident.get("status", ""))[:30],
+        "service": str(incident.get("service", ""))[:500],
+        "timeline": [],
+    }
+    for event in (incident.get("timeline") or [])[:12]:
+        if isinstance(event, dict):
+            safe["timeline"].append(
+                {
+                    "kind": str(event.get("kind", ""))[:40],
+                    "body": str(event.get("body", ""))[:300],
+                    "created_at": str(event.get("created_at", ""))[:50],
+                }
+            )
+
+    def encode() -> str:
+        # Escaped angle brackets prevent incident text from closing our delimiters.
+        return json.dumps(safe, ensure_ascii=False).replace("<", r"\u003c")
+
+    encoded = encode()
+    while len(encoded) > MAX_INPUT_CHARS:
+        if safe["description"]:
+            safe["description"] = safe["description"][: len(safe["description"]) // 2]
+        elif safe["timeline"]:
+            if len(safe["timeline"]) > 1:
+                safe["timeline"].pop()
+            else:
+                event = safe["timeline"][0]
+                if event["body"]:
+                    event["body"] = event["body"][: len(event["body"]) // 2]
+                else:
+                    safe["timeline"].clear()
+        elif safe["title"]:
+            safe["title"] = safe["title"][: len(safe["title"]) // 2]
+        elif safe["service"]:
+            safe["service"] = safe["service"][: len(safe["service"]) // 2]
+        else:
+            safe["severity"] = ""
+            safe["status"] = ""
+        encoded = encode()
+    return encoded
 
 
 def _parse_json(text: str) -> dict:
@@ -116,7 +145,12 @@ async def generate_incident_draft(incident: dict, draft_type: str) -> dict:
     mode = os.getenv("AI_MODE", "mock").lower()
     api_key = os.getenv("ANTHROPIC_API_KEY", "").strip()
     model = os.getenv("AI_MODEL", "claude-sonnet-5-6")
-    timeout = float(os.getenv("AI_TIMEOUT_SECONDS", "12"))
+    try:
+        timeout = float(os.getenv("AI_TIMEOUT_SECONDS", "12"))
+        if not 0 < timeout <= 120:
+            raise ValueError("AI_TIMEOUT_SECONDS must be between 0 and 120")
+    except ValueError as exc:
+        raise AIProviderError("AI timeout configuration is invalid") from exc
     if mode not in {"mock", "anthropic"}:
         raise AIProviderError("AI_MODE must be mock or anthropic")
     provider: LLMProvider = MockProvider()
@@ -137,10 +171,7 @@ async def generate_incident_draft(incident: dict, draft_type: str) -> dict:
             raise ValueError("provider output exceeded limit")
         parsed = _parse_json(text)
         if draft_type == "summary":
-            summary = str(parsed.get("summary", ""))
-            if not summary or len(summary) > 1000:
-                raise ValueError("invalid summary")
-            content = {"summary": summary}
+            content = Summary.model_validate(parsed).model_dump()
         else:
             content = {"postmortem": Postmortem.model_validate(parsed).model_dump()}
     except (asyncio.TimeoutError, TimeoutError) as exc:

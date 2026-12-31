@@ -9,17 +9,23 @@ from sqlalchemy.orm import Session
 from .database import get_db
 from .models import User
 
-SECRET_KEY = os.getenv("JWT_SECRET", "LOCAL_ONLY_CHANGE_ME_BEFORE_DEPLOYMENT")
+SECRET_KEY = os.getenv("JWT_SECRET", "")
+if len(SECRET_KEY) < 32:
+    raise RuntimeError("JWT_SECRET must be configured with at least 32 characters")
 ALGORITHM = "HS256"
 _pwd = CryptContext(schemes=["bcrypt"], deprecated="auto")
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login")
 
 
 def hash_password(password: str) -> str:
+    if len(password.encode("utf-8")) > 72:
+        raise ValueError("Password exceeds bcrypt's 72-byte limit")
     return _pwd.hash(password)
 
 
 def verify_password(password: str, hashed: str) -> bool:
+    if len(password.encode("utf-8")) > 72:
+        return False
     return _pwd.verify(password, hashed)
 
 

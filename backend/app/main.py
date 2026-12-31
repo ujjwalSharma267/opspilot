@@ -1,16 +1,18 @@
 import os, logging, uuid, time, json
+from contextlib import asynccontextmanager
+from ipaddress import ip_address
 from uuid import UUID
-from collections import defaultdict, deque
+from collections import OrderedDict, deque
 from datetime import datetime, timezone, timedelta
 from fastapi import FastAPI, Depends, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from starlette.exceptions import HTTPException as StarletteHTTPException
-from pydantic import BaseModel, EmailStr, Field, ConfigDict
+from pydantic import BaseModel, EmailStr, Field, ConfigDict, field_validator
 from sqlalchemy.orm import Session
 from sqlalchemy import select, func
-from .database import Base, engine, get_db
+from .database import get_db
 from .models import User, Service, Incident, IncidentEvent, Deployment
 from .security import (
     hash_password,
@@ -33,20 +35,49 @@ LATENCY = Histogram(
 )
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(message)s")
 logger = logging.getLogger("opspilot")
-RATE_BUCKETS = defaultdict(deque)
+RATE_BUCKETS = OrderedDict()
+MAX_RATE_BUCKETS = 10_000
 RATE_LIMITS = {"/api/auth/login": (10, 60), "/ai-summary": (20, 60)}
+
+
+def request_client_key(request: Request) -> str:
+    remote = request.client.host if request.client else "unknown"
+    if os.getenv("TRUST_PROXY_HEADERS", "false").lower() not in {"1", "true", "yes"}:
+        return remote
+    candidate = request.headers.get("x-real-ip", "").strip()
+    if not candidate:
+        forwarded = request.headers.get("x-forwarded-for", "")
+        candidate = forwarded.rsplit(",", 1)[-1].strip()
+    try:
+        return str(ip_address(candidate))
+    except ValueError:
+        return remote
+
+
+@asynccontextmanager
+async def lifespan(application: FastAPI):
+    del application
+    startup()
+    yield
+
+
 app = FastAPI(
     title="OpsPilot API",
     version="1.0.0",
     description="AI-assisted incident and deployment operations portal",
+    lifespan=lifespan,
 )
-origins = os.getenv(
-    "CORS_ORIGINS", "http://localhost:5173,http://localhost:8080"
-).split(",")
+origins = [
+    origin.strip()
+    for origin in os.getenv(
+        "CORS_ORIGINS", "http://localhost:5173,http://localhost:8080"
+    ).split(",")
+    if origin.strip()
+]
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
     allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
 )
@@ -54,7 +85,18 @@ app.add_middleware(
 
 @app.middleware("http")
 async def request_context(request: Request, call_next):
-    request_id = request.headers.get("X-Request-ID", str(uuid.uuid4()))[:100]
+    supplied_request_id = request.headers.get("X-Request-ID", "")
+    if (
+        supplied_request_id
+        and len(supplied_request_id) <= 100
+        and all(
+            character.isascii() and (character.isalnum() or character in "-_.:")
+            for character in supplied_request_id
+        )
+    ):
+        request_id = supplied_request_id
+    else:
+        request_id = str(uuid.uuid4())
     request.state.request_id = request_id
     started = time.perf_counter()
     limit_rule = next(
@@ -67,13 +109,43 @@ async def request_context(request: Request, call_next):
     )
     if limit_rule:
         limit, window = limit_rule
-        bucket = RATE_BUCKETS[
-            (request.client.host if request.client else "unknown", request.url.path)
-        ]
+        bucket_name = next(
+            suffix
+            for suffix, rule in RATE_LIMITS.items()
+            if rule == limit_rule and request.url.path.endswith(suffix)
+        )
+        bucket_key = (request_client_key(request), bucket_name)
+        bucket = RATE_BUCKETS.pop(bucket_key, deque())
+        RATE_BUCKETS[bucket_key] = bucket
+        if len(RATE_BUCKETS) > MAX_RATE_BUCKETS:
+            RATE_BUCKETS.popitem(last=False)
         now = time.monotonic()
         while bucket and now - bucket[0] > window:
             bucket.popleft()
         if len(bucket) >= limit:
+            route_path = (
+                "/api/auth/login"
+                if bucket_name == "/api/auth/login"
+                else "/api/incidents/{incident_id}/ai-summary"
+            )
+            REQUESTS.labels(request.method, route_path, "429").inc()
+            LATENCY.labels(request.method, route_path).observe(
+                time.perf_counter() - started
+            )
+            logger.info(
+                json.dumps(
+                    {
+                        "event": "http_request",
+                        "request_id": request_id,
+                        "user_id": None,
+                        "incident_id": None,
+                        "method": request.method,
+                        "route": route_path,
+                        "status": 429,
+                    },
+                    separators=(",", ":"),
+                )
+            )
             return JSONResponse(
                 status_code=429,
                 content={
@@ -87,9 +159,9 @@ async def request_context(request: Request, call_next):
             )
         bucket.append(now)
     response = await call_next(request)
+    route = request.scope.get("route")
+    route_path = getattr(route, "path", "/unmatched")
     if request.url.path != "/metrics":
-        route = request.scope.get("route")
-        route_path = getattr(route, "path", request.url.path)
         REQUESTS.labels(request.method, route_path, str(response.status_code)).inc()
         LATENCY.labels(request.method, route_path).observe(
             time.perf_counter() - started
@@ -164,7 +236,16 @@ async def validation_error(request: Request, exc: RequestValidationError):
 
 @app.exception_handler(Exception)
 async def unhandled_error(request: Request, exc: Exception):
-    logger.exception("Unhandled application error")
+    logger.error(
+        json.dumps(
+            {
+                "event": "http_request_failed",
+                "request_id": getattr(request.state, "request_id", None),
+                "exception_type": type(exc).__name__,
+            },
+            separators=(",", ":"),
+        )
+    )
     return JSONResponse(
         status_code=500,
         content={
@@ -178,28 +259,28 @@ async def unhandled_error(request: Request, exc: Exception):
     )
 
 
-@app.on_event("startup")
 def startup():
-    Base.metadata.create_all(bind=engine)
+    if os.getenv("SEED_DEMO_DATA", "false").lower() not in {"1", "true", "yes"}:
+        return
     db = next(get_db())
     try:
 
         demo_users = [
             User(
                 email="admin@opspilot.dev",
-                name="Demo Admin",
+                full_name="Demo Admin",
                 password_hash=hash_password("AdminDemo!2026"),
                 role="admin",
             ),
             User(
                 email="engineer@opspilot.dev",
-                name="Demo Engineer",
+                full_name="Demo Engineer",
                 password_hash=hash_password("EngineerDemo!2026"),
                 role="engineer",
             ),
             User(
                 email="viewer@opspilot.dev",
-                name="Demo Viewer",
+                full_name="Demo Viewer",
                 password_hash=hash_password("ViewerDemo!2026"),
                 role="viewer",
             ),
@@ -246,11 +327,27 @@ class LoginIn(BaseModel):
     email: EmailStr
     password: str = Field(min_length=8, max_length=72)
 
+    @field_validator("password")
+    @classmethod
+    def password_must_fit_bcrypt(cls, value: str) -> str:
+        if len(value.encode("utf-8")) > 72:
+            raise ValueError("Password must be at most 72 UTF-8 bytes")
+        return value
+
 
 class ServiceIn(BaseModel):
     name: str = Field(min_length=2, max_length=120)
     owner: str = Field(min_length=2, max_length=120)
     environment: str = Field(default="dev", max_length=40)
+    repo_url: str | None = Field(default=None, max_length=500)
+    health_status: str | None = None
+    health: str | None = None
+
+
+class ServicePatchIn(BaseModel):
+    name: str | None = Field(default=None, min_length=2, max_length=120)
+    owner: str | None = Field(default=None, min_length=2, max_length=120)
+    environment: str | None = Field(default=None, max_length=40)
     repo_url: str | None = Field(default=None, max_length=500)
     health_status: str | None = None
     health: str | None = None
@@ -280,7 +377,7 @@ class DeploymentIn(BaseModel):
 class UserOut(BaseModel):
     id: UUID
     email: str
-    name: str
+    name: str = Field(validation_alias="full_name")
     role: str
     model_config = ConfigDict(from_attributes=True)
 
@@ -405,7 +502,6 @@ def create_service(
     return service_dict(obj)
 
 
-@app.patch("/api/services/{service_id}")
 @app.put("/api/services/{service_id}")
 def update_service(
     service_id: UUID,
@@ -436,6 +532,52 @@ def update_service(
     obj.owner = data.owner
     obj.environment = environment
     obj.repo_url = data.repo_url
+    obj.health_status = health
+    db.commit()
+    db.refresh(obj)
+    return service_dict(obj)
+
+
+@app.patch("/api/services/{service_id}")
+def patch_service(
+    service_id: UUID,
+    data: ServicePatchIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("admin")),
+):
+    obj = db.get(Service, service_id)
+    if not obj:
+        raise HTTPException(404, "Service not found")
+    changes = data.model_dump(exclude_unset=True)
+    if not changes:
+        raise HTTPException(422, "At least one service field is required")
+    for field in ("name", "owner", "environment", "health", "health_status"):
+        if field in changes and changes[field] is None:
+            raise HTTPException(422, f"{field} cannot be null")
+    environment = changes.get("environment", obj.environment)
+    if environment == "production":
+        environment = "prod"
+    health = changes.get("health", changes.get("health_status", obj.health_status))
+    if environment not in {"dev", "staging", "prod"}:
+        raise HTTPException(422, "Invalid environment")
+    if health not in {"healthy", "degraded", "down"}:
+        raise HTTPException(422, "Invalid health")
+    name = changes.get("name", obj.name)
+    if db.scalar(
+        select(Service).where(
+            Service.name == name,
+            Service.environment == environment,
+            Service.id != service_id,
+        )
+    ):
+        raise HTTPException(
+            409, "A service with this name already exists in this environment"
+        )
+    obj.name = name
+    obj.owner = changes.get("owner", obj.owner)
+    obj.environment = environment
+    if "repo_url" in changes:
+        obj.repo_url = changes["repo_url"]
     obj.health_status = health
     db.commit()
     db.refresh(obj)
@@ -489,7 +631,10 @@ def list_incidents(
         raise HTTPException(422, "Invalid severity")
     search_text = q or search
     if search_text:
-        query = query.where(Incident.title.ilike(f"%{search_text[:100]}%"))
+        pattern = f"%{search_text[:100]}%"
+        query = query.where(
+            Incident.title.ilike(pattern) | Incident.description.ilike(pattern)
+        )
     if status:
         query = query.where(Incident.status == status)
     if severity:
@@ -528,7 +673,7 @@ def incident_dict(x):
         }
         for e in x.events
     ]
-    assignee_name = x.assignee_user.full_name if x.assignee_user else x.assignee
+    assignee_name = x.assignee_user.full_name if x.assignee_user else x.assignee_label
     return {
         "id": x.id,
         "title": x.title,
@@ -563,7 +708,9 @@ def create_incident(
         raise HTTPException(404, "Service not found")
     if data.assignee_id and not db.get(User, data.assignee_id):
         raise HTTPException(404, "Assignee not found")
-    x = Incident(**data.model_dump(), created_by=user.id)
+    incident_values = data.model_dump(exclude={"assignee"})
+    incident_values["assignee_label"] = data.assignee
+    x = Incident(**incident_values, created_by=user.id)
     db.add(x)
     db.commit()
     db.refresh(x)
@@ -607,9 +754,6 @@ def transition_incident(
             new_status=next_status,
         )
     )
-    db.commit()
-    db.refresh(x)
-    return incident_dict(x)
 
 
 @app.patch("/api/incidents/{incident_id}/status")
@@ -622,7 +766,10 @@ def update_incident(
     x = db.get(Incident, incident_id)
     if not x:
         raise HTTPException(404, "Incident not found")
-    return transition_incident(x, data.status, data.message, db, user)
+    transition_incident(x, data.status, data.message, db, user)
+    db.commit()
+    db.refresh(x)
+    return incident_dict(x)
 
 
 @app.post("/api/incidents/{incident_id}/ai-summary")
@@ -685,7 +832,7 @@ def deployments(
             "version": d.version,
             "environment": d.environment,
             "status": d.status,
-            "deployed_by": d.deployed_by,
+            "deployed_by": d.deployed_by_label,
             "deployed_at": d.deployed_at,
         }
         for d in rows
@@ -813,6 +960,19 @@ class UserCreateIn(BaseModel):
     password: str = Field(min_length=12, max_length=72)
     role: str = "engineer"
 
+    @field_validator("password")
+    @classmethod
+    def password_must_fit_bcrypt(cls, value: str) -> str:
+        if len(value.encode("utf-8")) > 72:
+            raise ValueError("Password must be at most 72 UTF-8 bytes")
+        return value
+
+
+class UserPatchIn(BaseModel):
+    name: str | None = Field(default=None, min_length=2, max_length=120)
+    role: str | None = None
+    is_active: bool | None = None
+
 
 @app.patch("/api/incidents/{incident_id}")
 def edit_incident(
@@ -836,8 +996,12 @@ def edit_incident(
     assignee_id = changes.get("assignee_id")
     if assignee_id is not None and not db.get(User, assignee_id):
         raise HTTPException(404, "Assignee not found")
-    if assignee_id is not None:
-        changes["assignee"] = db.get(User, assignee_id).full_name
+    if "assignee_id" in changes:
+        changes["assignee_label"] = (
+            db.get(User, assignee_id).full_name if assignee_id is not None else None
+        )
+    elif "assignee" in changes:
+        changes["assignee_label"] = changes.pop("assignee")
     if next_status is not None:
         transition_incident(
             incident, next_status, f"Status changed to {next_status}", db, user
@@ -898,12 +1062,20 @@ def create_incident_event(
 
 @app.get("/api/users")
 def list_users(
-    db: Session = Depends(get_db), user: User = Depends(require_roles("admin"))
+    page: int = 1,
+    size: int = 20,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("admin")),
 ):
-    return [
+    page_params(page, size)
+    total = db.scalar(select(func.count()).select_from(User)) or 0
+    items = [
         UserOut.model_validate(item).model_dump()
-        for item in db.scalars(select(User).order_by(User.id)).all()
+        for item in db.scalars(
+            select(User).order_by(User.full_name).offset((page - 1) * size).limit(size)
+        ).all()
     ]
+    return {"items": items, "total": total, "page": page, "size": size}
 
 
 @app.get("/api/users/assignees")
@@ -931,7 +1103,7 @@ def create_user(
         raise HTTPException(409, "Email already registered")
     created = User(
         email=data.email,
-        name=data.name,
+        full_name=data.name,
         password_hash=hash_password(data.password),
         role=data.role,
     )
@@ -941,6 +1113,54 @@ def create_user(
     return created
 
 
+@app.patch("/api/users/{user_id}", response_model=UserOut)
+def update_user(
+    user_id: UUID,
+    data: UserPatchIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("admin")),
+):
+    target = db.get(User, user_id)
+    if not target:
+        raise HTTPException(404, "User not found")
+    changes = data.model_dump(exclude_unset=True)
+    if not changes:
+        raise HTTPException(422, "At least one user field is required")
+    role = changes.get("role", target.role)
+    is_active = changes.get("is_active", target.is_active)
+    if "name" in changes and changes["name"] is None:
+        raise HTTPException(422, "name cannot be null")
+    if not isinstance(is_active, bool):
+        raise HTTPException(422, "is_active must be a boolean")
+    if role not in {"admin", "engineer", "viewer"}:
+        raise HTTPException(422, "Invalid role")
+    if target.id == user.id and (role != "admin" or not is_active):
+        raise HTTPException(
+            409, "You cannot remove or deactivate your own admin account"
+        )
+    if (
+        target.role == "admin"
+        and target.is_active
+        and (role != "admin" or not is_active)
+    ):
+        other_admin = db.scalar(
+            select(User.id).where(
+                User.id != target.id,
+                User.role == "admin",
+                User.is_active.is_(True),
+            )
+        )
+        if not other_admin:
+            raise HTTPException(409, "At least one active administrator must remain")
+    if "name" in changes:
+        target.full_name = changes["name"]
+    target.role = role
+    target.is_active = is_active
+    db.commit()
+    db.refresh(target)
+    return target
+
+
 @app.patch("/api/users/{user_id}/role", response_model=UserOut)
 def change_user_role(
     user_id: UUID,
@@ -948,14 +1168,4 @@ def change_user_role(
     db: Session = Depends(get_db),
     user: User = Depends(require_roles("admin")),
 ):
-    target = db.get(User, user_id)
-    if not target:
-        raise HTTPException(404, "User not found")
-    if role not in {"admin", "engineer", "viewer"}:
-        raise HTTPException(422, "Invalid role")
-    if target.id == user.id and role != "admin":
-        raise HTTPException(409, "You cannot remove your own admin role")
-    target.role = role
-    db.commit()
-    db.refresh(target)
-    return target
+    return update_user(user_id, UserPatchIn(role=role), db, user)
