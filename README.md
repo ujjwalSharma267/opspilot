@@ -15,6 +15,8 @@ cp .env.example .env
 docker compose up --build
 ```
 
+In PowerShell, use `Copy-Item .env.example .env` for the first command. The Compose ports bind to loopback so the demo credentials and fallback secrets stay local to the machine.
+
 Open:
 - UI: http://localhost:8080
 - API docs: http://localhost:8000/docs
@@ -55,7 +57,7 @@ flowchart LR
 - `users`: identity, bcrypt password hash and role.
 - `services`: name, owner, environment, repository URL and health status.
 - `incidents`: service, severity, status, assignee, creator, timestamps; `resolved_at` is set when the incident transitions to resolved and is used for MTTR.
-- `incident_updates`: append-only timeline messages associated with an incident and user.
+- `incident_events`: append-only timeline messages and status changes associated with an incident and user.
 - `deployments`: service, version/commit, environment, status, deployer and timestamp.
 
 All primary identifiers are UUIDs. Database timestamps are UTC. `incident_events` is the incident timeline; status changes and comments are represented there. Services cannot be deleted while incidents or deployments refer to them. Incident transitions are sequential (`open` → `investigating` → `resolved` → `closed`); average MTTR uses resolved and closed incidents and is unavailable when there is no resolved data.
@@ -67,7 +69,7 @@ All primary identifiers are UUIDs. Database timestamps are UTC. `incident_events
 | POST | `/api/auth/login` | Public | Obtain short-lived JWT |
 | GET | `/api/auth/me` | Authenticated | Current user |
 | GET/POST | `/api/services` | Auth / Admin | List / create service |
-| PUT/DELETE | `/api/services/{id}` | Admin | Update / delete service |
+| PATCH/PUT/DELETE | `/api/services/{id}` | Admin | Partially update, replace or delete service |
 | GET/POST | `/api/incidents` | Auth / Engineer+ | Search/list / create incident |
 | GET | `/api/incidents/{id}` | Authenticated | Incident detail + timeline |
 | PATCH | `/api/incidents/{id}` | Engineer+ | Edit incident title, description, severity or assignee |
@@ -76,7 +78,7 @@ All primary identifiers are UUIDs. Database timestamps are UTC. `incident_events
 | POST | `/api/incidents/{id}/ai-summary` | Engineer+ | Generate summary/postmortem draft |
 | GET/POST | `/api/deployments` | Auth / Engineer+ | Paginated list / record deployments |
 | GET/POST | `/api/users` | Admin | List / create users |
-| PATCH | `/api/users/{id}/role` | Admin | Change a user role |
+| PATCH | `/api/users/{id}` | Admin | Update a user's name, role or active state |
 | GET | `/api/dashboard` | Authenticated | KPI aggregates |
 
 List endpoints support pagination. Incidents support `search`, `status`, `severity`, `service_id`, `page` and `page_size` query parameters. FastAPI provides interactive OpenAPI documentation at `/docs`.
@@ -85,7 +87,7 @@ List endpoints support pagination. Incidents support `search`, `status`, `severi
 
 - `AI_MODE=mock` is the default and creates deterministic summary or postmortem drafts from incident fields and timeline events.
 - Optional Anthropic mode uses `ANTHROPIC_API_KEY`, `AI_MODEL` and `AI_TIMEOUT_SECONDS`. Drafts are bounded, validated and labeled for human review.
-- The provider call has a 12-second timeout. Provider failures return HTTP 503 without exposing provider internals.
+- The provider call has a 12-second timeout. Provider failures return HTTP 502 without exposing provider internals.
 - Incident text is treated as untrusted data, input fields are bounded, and generated output is capped. UI labels the result as a draft requiring human review.
 - Never paste secrets or personal data into incident descriptions. Provider usage/cost reconciliation must use provider billing data; the sample's estimated cost is not a billing-grade measurement.
 
@@ -109,6 +111,8 @@ make test
 ```
 
 `make test` runs the backend suite and builds the frontend image with `npm ci` from the committed lockfile. To run the checks separately:
+
+On Windows without GNU Make, run `docker compose run --rm backend-test` and `docker compose build frontend`.
 
 ```bash
 cd backend
@@ -137,6 +141,8 @@ The automated tests cover health, seeded login, Viewer RBAC denial, incident cre
 - Compose includes PostgreSQL and backend health gating, an Nginx `/api` proxy, frontend health checks and persistent storage.
 - Helm chart under `helm/opspilot` contains frontend/backend Deployments and Services, Ingress, ConfigMap, Secret reference example, probes, resource requests/limits, HPA and a basic NetworkPolicy.
 - The chart expects a managed/external PostgreSQL database and a pre-created `opspilot-secrets` Secret containing `DATABASE_URL` and `JWT_SECRET`; include `ANTHROPIC_API_KEY` only when real-provider mode is enabled. Populate it through an approved Secrets Manager integration. Secret values are not stored in Helm values. Its pre-install/pre-upgrade Job runs Alembic before the backend rollout; install a metrics server for HPA metrics.
+- Helm disables local demo account seeding. After the first install, create the first admin interactively from a private operator session: `kubectl exec -it deploy/opspilot-backend -n opspilot -- python -m app.bootstrap_admin admin@example.com "Ops Admin"`. The command prompts for a 12+ character password and refuses to run when an admin already exists. For dev, use the `opspilot-dev` namespace.
+- Production values reference the pre-created `opspilot-tls` TLS Secret. Create it before installing the chart and replace the example hostname with the real frontend hostname.
 
 Validate locally when tools are installed:
 
@@ -144,6 +150,18 @@ Validate locally when tools are installed:
 helm lint helm/opspilot
 helm template opspilot helm/opspilot -f helm/opspilot/values-dev.yaml
 ```
+
+For a real install, first build and publish versioned backend/frontend images and set the values to those tags. Create the `opspilot-secrets` Kubernetes Secret out of band from `docs/secret.example.yaml` after filling its placeholders in a private working copy. The production values also require an existing `opspilot-tls` Secret, an Ingress NGINX controller and a metrics server. Then install with:
+
+```bash
+helm upgrade --install opspilot helm/opspilot --namespace opspilot --create-namespace \
+  -f helm/opspilot/values-prod.yaml \
+  --set-string image.backend=ghcr.io/ORG/opspilot-backend:VERSION \
+  --set-string image.frontend=ghcr.io/ORG/opspilot-frontend:VERSION \
+  --set ingress.host=opspilot.example.com
+```
+
+The chart is validated but has not been installed. The backend service is ClusterIP-only; use an operator network path for the private EKS API. Production API docs are not exposed by Ingress; use a private port-forward if needed.
 
 ## Terraform (plan/validate only)
 
@@ -200,11 +218,11 @@ Alert proposal: `monitoring/alerts.yml` triggers a warning when the 5-minute ser
 
 ChatGPT was used as an implementation assistant to inspect the plan and codebase, help implement application and infrastructure changes, run local checks, and prepare documentation. The project owner should review and understand each submitted change and update this disclosure if additional tools or contributors are used.
 
-## What I would do next with another week
+## Further production work
 
 1. Add comprehensive unit/API/integration tests and test coverage reporting.
-2. Add append-only audit logging, auth/AI rate limiting, refresh-token rotation and CSP.
-3. Add request metrics middleware, alert rules, Grafana dashboard and structured request/user correlation.
+2. Add durable audit logging, shared auth/AI rate limiting and refresh-token rotation.
+3. Deploy Prometheus scraping and alert rules, then add a Grafana dashboard and measured SLO reporting.
 4. Complete Terraform runtime/IAM modules and OIDC-based image publishing/deployment.
 5. Add background AI jobs, retries, provider token accounting and persisted AI draft history.
 6. Add object-level ownership rules and accessibility review.

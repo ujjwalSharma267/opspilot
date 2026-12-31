@@ -17,7 +17,9 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg://opspilot:${POSTGRES_PASSWORD:-local_demo_db_password}@db:5432/opspilot
       JWT_SECRET: ${JWT_SECRET:-local_only_change_this_secret_please_123456}
+      SEED_DEMO_DATA: "true"
       CORS_ORIGINS: http://localhost:5173,http://localhost:8080
+      TRUST_PROXY_HEADERS: "true"
       AI_MODE: ${AI_MODE:-mock}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       AI_MODEL: ${AI_MODEL:-claude-sonnet-5-6}
@@ -25,7 +27,7 @@ services:
       AI_INPUT_USD_PER_1M: ${AI_INPUT_USD_PER_1M:-2}
       AI_OUTPUT_USD_PER_1M: ${AI_OUTPUT_USD_PER_1M:-10}
     depends_on: {db: {condition: service_healthy}}
-    ports: ["${BACKEND_HOST_PORT:-8000}:8000"]
+    ports: ["127.0.0.1:${BACKEND_HOST_PORT:-8000}:8000"]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready')"]
       interval: 10s
@@ -46,7 +48,7 @@ services:
   frontend:
     build: {context: ./frontend, args: {VITE_API_URL: ""}}
     depends_on: {backend: {condition: service_healthy}}
-    ports: ["${FRONTEND_HOST_PORT:-8080}:8080"]
+    ports: ["127.0.0.1:${FRONTEND_HOST_PORT:-8080}:8080"]
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/"]
       interval: 10s

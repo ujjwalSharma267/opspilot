@@ -4,6 +4,8 @@ metadata:
   name: opspilot-config
   namespace: {{ .Values.namespace }}
 data:
+  SEED_DEMO_DATA: "false"
+  TRUST_PROXY_HEADERS: "true"
   AI_MODE: {{ .Values.ai.mode | quote }}
   AI_MODEL: {{ .Values.ai.model | quote }}
   AI_TIMEOUT_SECONDS: {{ .Values.ai.timeoutSeconds | quote }}
